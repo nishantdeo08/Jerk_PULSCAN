@@ -1,13 +1,20 @@
-// Jerk PULSCAN - shared host code (C99, also compiles as C++ for nvcc)
+// Jerk PULSCAN v2 - shared host code (C99, also compiles as C++ for nvcc)
 //
-// Used by both jerk_pulscan.c (CPU/OpenMP) and jerk_pulscan_gpu.cu (CUDA).
-// Contains:
-//   * jerk template generation ("recursive boxcar" kernels built from n boxcars)
-//   * template file read/write (so Python/CPU/GPU can share identical templates)
-//   * candidate statistics (chi^2 -> sigma, as in PULSCAN, generalised to
-//     weighted boxcar sums)
-//   * .fft/.inf reading, PULSCAN-style median/MAD normalisation, harmonic decimation
-//   * candidate output
+// Used by jerk_pulscan.c (CPU/OpenMP) and jerk_pulscan_gpu.cu (CUDA).
+//
+// What changed from v1 (see README):
+//   * templates are parameterised by the MID-OBSERVATION fdot (z = z_mid) and fddot (w);
+//     z_mid >= 0 is then exactly one half of the time-reversal symmetry, so the bank has
+//     no redundant half and no coverage gap (v1 used start-of-observation z >= 0)
+//   * the w = 0 row is always present and is exactly PULSCAN's boxcar of width z+1
+//   * w != 0 kernels are a layer cake of the TRUE expected power profile (FFT of a
+//     noiseless chirp, averaged over the unknown sub-bin offset), with the level
+//     scaling chosen per template to maximise the matched-filter efficiency
+//   * identical kernels are removed
+//   * the tail probability of a weighted boxcar sum uses a saddlepoint approximation
+//     (Barndorff-Nielsen r*), exact gamma tail for single-weight kernels
+//   * the number of independent trials is calibrated on simulated noise (cached), and a
+//     "two-look" rule guarantees PULSCAN templates are scored with PULSCAN-only trials
 //
 // Based on PULSCAN by J. White, K. Adamek, J. Roy, S. Ransom, W. Armour (2023)
 
@@ -17,14 +24,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <math.h>
+#include <sys/stat.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
+#define JP_VERSION "2.0"
 #define JP_SPEED_OF_LIGHT 299792458.0
 #define JP_MAX_LINE 65536
+#define JP_MAX_HARM 16
+#define JP_MAX_WEIGHTS 64
 
 // ANSI colour codes (same as PULSCAN)
 #define RESET    "\033[0m"
@@ -41,24 +56,26 @@
 /*  Data structures                                                          */
 /* ------------------------------------------------------------------------- */
 
-// One boxcar of a recursive-boxcar kernel.
-// Kernel bin d (0 <= d < template.length) gets +weight if start <= d < start+width.
+// One boxcar: kernel bin d (0 <= d < length) gets +weight if start <= d < start+width.
 typedef struct {
     int   start;
     int   width;
     float weight;
 } jp_box_t;
 
-// One jerk template = a sum of nbox boxcars.
 typedef struct {
-    double z;            // fdot * T^2   (bins drifted over the observation)
+    double z;            // fdot * T^2 at MID-observation (z_mid)
     double w;            // fddot * T^3
     int    length;       // kernel length in bins
     int    nbox;         // number of boxcars after merging identical ones
     int    first_box;    // index into the global box array
-    double s1;           // sum_d K(d)
-    double s2;           // sum_d K(d)^2
-    double rmid_offset;  // r(T/2) relative to kernel bin 0
+    int    is_pulscan;   // 1 = w = 0 row: PULSCAN's plain boxcar of width z+1
+    double s1, s2;       // sum K, sum K^2
+    double rmid_offset;  // E[r(T/2)] relative to kernel bin 0
+    double eta;          // matched-filter efficiency vs the true response (diagnostic, 0 if unknown)
+    int    nw;           // number of distinct non-zero kernel values
+    double wval[JP_MAX_WEIGHTS];  // distinct kernel values
+    double wcnt[JP_MAX_WEIGHTS];  // number of bins with that value
 } jp_template_t;
 
 typedef struct {
@@ -66,16 +83,25 @@ typedef struct {
     jp_box_t*      boxes;
     int            ntemplates;
     int            nboxes_total;
-    int            max_length;     // longest kernel (halo needed by the search)
+    int            npulscan;       // templates with is_pulscan = 1
+    int            max_length;
     int            max_nbox;
-    double         trials_factor;  // independent trials per spectral bin
+    int            nremoved;       // duplicates removed at build time
+    // trials per spectral bin for each harmonic stage (index 1..16)
+    //   all: minimum p over the whole bank;  pul: minimum p over the PULSCAN (w=0) templates only
+    int            trials_mode;    // 0 = calibrated, 1 = PULSCAN analytic (zmax/6.95 x n_w, v1-compatible)
+    double         trials_all[JP_MAX_HARM + 1];
+    double         trials_pul[JP_MAX_HARM + 1];
+    int            have_trials[JP_MAX_HARM + 1];
+    double         analytic_factor;  // used for trials_mode 1
+    uint64_t       hash;
 } jp_template_bank_t;
 
 typedef struct {
     double sigma;
-    double power;      // chi^2-equivalent power y/c, y = sum_d K(d) X[i+d], c = S2/S1
+    double power;      // chi^2-equivalent power y/c, c = S2/S1 (= PULSCAN power for w = 0)
     double r;          // Fourier bin at mid-observation (fundamental)
-    long   index;      // window start bin in the (decimated) search array
+    long   index;
     double z;
     double w;
     int    harmonic;
@@ -83,14 +109,10 @@ typedef struct {
 } jp_candidate_t;
 
 /* ------------------------------------------------------------------------- */
-/*  Statistics (ported from PULSCAN / PRESTO)                                */
+/*  Tail probabilities                                                       */
 /* ------------------------------------------------------------------------- */
 
-// log Q(a, x), Q = upper regularised incomplete gamma, evaluated in log space
-// (series / Lentz continued fraction, Numerical Recipes 6.2).
-// PULSCAN's asymptotic expansion is only exact for integer a; the recursive
-// boxcar statistic has non-integer effective dof, so this general form is used.
-// For integer a it agrees with PULSCAN to rounding.
+// log Q(a, x), Q = upper regularised incomplete gamma (log space; NR 6.2)
 static inline double jp_log_gammaq(double a, double x) {
     if (x <= 0.0) return 0.0;
     double gln = lgamma(a);
@@ -122,6 +144,66 @@ static inline double jp_log_gammaq(double a, double x) {
     }
 }
 
+// log of the standard normal upper tail, accurate for all x
+static inline double jp_log_norm_sf(double x) {
+    if (x < 8.0) return log(0.5 * erfc(x / sqrt(2.0)));
+    double x2 = x * x;
+    double s = 1.0 - 1.0 / x2 + 3.0 / (x2 * x2) - 15.0 / (x2 * x2 * x2) + 105.0 / (x2 * x2 * x2 * x2);
+    return -0.5 * x2 - log(x) - 0.5 * log(2.0 * M_PI) + log(s);
+}
+
+// log P(Y > y) for Y = sum_j a_j * Gamma(shape k_j, scale 2) (a weighted sum of chi^2).
+// Single weight: exact. Otherwise Barndorff-Nielsen r* saddlepoint (relative error in p of
+// order 1e-2 or better in the far tail; validated against Monte Carlo in testing/).
+static inline double jp_logsf_weighted(double y, const double* a, const double* k, int n) {
+    if (y <= 0.0) return 0.0;
+    if (n == 1) return jp_log_gammaq(k[0], y / (2.0 * a[0]));
+    double mean = 0.0, var = 0.0, amax = 0.0;
+    for (int j = 0; j < n; j++) { mean += 2.0 * a[j] * k[j]; var += 4.0 * a[j] * a[j] * k[j]; if (a[j] > amax) amax = a[j]; }
+    if (y <= mean + 1e-3 * sqrt(var)) {
+        // body of the distribution (never significant): Welch-Satterthwaite is adequate here
+        double S1 = 0, S2 = 0, D = 0;
+        for (int j = 0; j < n; j++) { S1 += a[j] * k[j]; S2 += a[j] * a[j] * k[j]; D += k[j]; }
+        double c = S2 / S1, nu = 2.0 * S1 * S1 / S2;
+        return jp_log_gammaq(0.5 * nu, 0.5 * y / c);
+    }
+    // solve K'(s) = y on (0, 1/(2 amax)); K'(s) = sum 2 a k / (1 - 2 a s), increasing
+    double hi = 1.0 / (2.0 * amax), lo = 0.0, s = 0.5 * hi;
+    for (int it = 0; it < 200; it++) {
+        double K1 = 0.0, K2 = 0.0;
+        for (int j = 0; j < n; j++) {
+            double q = 1.0 / (1.0 - 2.0 * a[j] * s);
+            K1 += 2.0 * a[j] * k[j] * q;
+            K2 += 4.0 * a[j] * a[j] * k[j] * q * q;
+        }
+        double f = K1 - y;
+        if (f > 0) hi = s; else lo = s;
+        double sn = s - f / K2;                       // Newton
+        if (!(sn > lo && sn < hi)) sn = 0.5 * (lo + hi);  // safeguard
+        if (fabs(sn - s) <= 1e-15 * fabs(s) + 1e-300) { s = sn; break; }
+        s = sn;
+    }
+    double K = 0.0, K2 = 0.0;
+    for (int j = 0; j < n; j++) {
+        double t = 1.0 - 2.0 * a[j] * s;
+        K -= k[j] * log(t);
+        K2 += 4.0 * a[j] * a[j] * k[j] / (t * t);
+    }
+    double wsq = 2.0 * (s * y - K);
+    if (wsq <= 0.0) return log(0.5);
+    double wv = sqrt(wsq), uv = s * sqrt(K2);
+    double rstar = wv + log(uv / wv) / wv;
+    return jp_log_norm_sf(rstar);
+}
+
+// Single-trial log p of a template output y at harmonic stage H (each X bin = D = H(H+1)/2 powers)
+static inline double jp_template_logp(double y, const jp_template_t* t, int harmonic) {
+    double D = 0.5 * harmonic * (harmonic + 1);
+    double k[JP_MAX_WEIGHTS];
+    for (int j = 0; j < t->nw; j++) k[j] = D * t->wcnt[j];
+    return jp_logsf_weighted(y, t->wval, k, t->nw);
+}
+
 static inline double jp_extended_equiv_gaussian_sigma(double logp) {
     double t, num, denom;
     t = sqrt(-2.0 * logp);
@@ -130,15 +212,7 @@ static inline double jp_extended_equiv_gaussian_sigma(double logp) {
     return t - num / denom;
 }
 
-// Natural log of the chi^2 survival probability, valid for non-integer dof
-static inline double jp_chi2_logp(double chi2, double dof) {
-    if (chi2 <= 0.0) return 0.0;
-    return jp_log_gammaq(0.5 * dof, 0.5 * chi2);
-}
-
-// x such that the upper Gaussian tail Q(x) = q, for 0 < q < 1.
-// Acklam's rational approximation + one Halley refinement step (~1e-15 rel.).
-// Thread-safe replacement for cdfnor() (the cdflib routines keep static state).
+// x such that the upper Gaussian tail Q(x) = q (Acklam + one Halley step). Thread-safe.
 static inline double jp_inverse_normal_upper(double q) {
     static const double a[6] = {-3.969683028665376e+01,  2.209460984245205e+02, -2.759285104469687e+02,
                                  1.383577518672690e+02, -3.066479806614716e+01,  2.506628277459239e+00};
@@ -149,7 +223,6 @@ static inline double jp_inverse_normal_upper(double q) {
     static const double d[4] = { 7.784695709041462e-03,  3.224671290700398e-01,  2.445134137142996e+00,
                                  3.754408661907416e+00};
     double p = q, x, r;
-    // x below is the lower-tail quantile of p; the answer is -x
     if (p < 0.02425) {
         r = sqrt(-2.0 * log(p));
         x = (((((c[0]*r + c[1])*r + c[2])*r + c[3])*r + c[4])*r + c[5]) /
@@ -164,7 +237,6 @@ static inline double jp_inverse_normal_upper(double q) {
         x = -(((((c[0]*r + c[1])*r + c[2])*r + c[3])*r + c[4])*r + c[5]) /
              ((((d[0]*r + d[1])*r + d[2])*r + d[3])*r + 1.0);
     }
-    // Halley step on Phi(x) = p
     double e = 0.5 * erfc(-x / sqrt(2.0)) - p;
     double u = e * sqrt(2.0 * M_PI) * exp(0.5 * x * x);
     x = x - u / (1.0 + 0.5 * x * u);
@@ -173,243 +245,306 @@ static inline double jp_inverse_normal_upper(double q) {
 
 static inline double jp_equivalent_gaussian_sigma(double logp) {
     double x;
-    if (logp >= 0.0) return 0.0;             // guard: probability >= 1 after trials correction
+    if (logp >= log(0.5)) return 0.0;
     if (logp < -600.0) x = jp_extended_equiv_gaussian_sigma(logp);
     else               x = jp_inverse_normal_upper(exp(logp));
     return (x < 0.0) ? 0.0 : x;
 }
 
-// Significance of a weighted boxcar sum.
-//
-// y = sum_d K(d) X_d where each X_d is the sum of D = h(h+1)/2 normalised powers
-// (chi^2 with 2 dof each). y is approximated as c * chi^2_nu (Welch-Satterthwaite):
-//     c  = S2 / S1,   nu = 2 D S1^2 / S2,   S1 = sum K, S2 = sum K^2
-// For a single unit-weight boxcar of width W this reduces exactly to PULSCAN:
-//     c = 1, nu = 2 D W.
-static inline double jp_candidate_sigma(double y, const jp_template_t* t, int harmonic, double num_trials) {
-    if (y <= 0.0) return 0.0;
-    double D = 0.5 * harmonic * (harmonic + 1);
-    double c = t->s2 / t->s1;
-    double nu = 2.0 * D * t->s1 * t->s1 / t->s2;
-    double logp = jp_chi2_logp(y / c, nu) + log(num_trials);
-    return jp_equivalent_gaussian_sigma(logp);
+// log of the number of trials a candidate from template t is charged with (harmonic H, N_h bins)
+static inline double jp_log_trials(const jp_template_bank_t* bank, const jp_template_t* t, int H, long N_h) {
+    if (bank->trials_mode == 1) return log((double)N_h * bank->analytic_factor);
+    int two_looks = (bank->npulscan > 0 && bank->npulscan < bank->ntemplates);
+    double per_bin = t->is_pulscan ? bank->trials_pul[H] : bank->trials_all[H];
+    if (per_bin < 1e-6) per_bin = 1e-6;
+    return log((double)N_h * per_bin) + (two_looks ? log(2.0) : 0.0);
 }
 
-// Smallest y with sigma >= sigma_threshold (bisection). Used to screen per-chunk
-// maxima cheaply before computing the exact sigma.
-static inline double jp_power_threshold(const jp_template_t* t, int harmonic, double num_trials, double sigma_threshold) {
-    double D = 0.5 * harmonic * (harmonic + 1);
-    double lo = 0.0;
-    double hi = 2.0 * D * t->s1;          // the mean of y
+// Trials-corrected sigma of a candidate
+static inline double jp_candidate_sigma(double y, const jp_template_bank_t* bank, const jp_template_t* t, int H, long N_h) {
+    if (y <= 0.0) return 0.0;
+    return jp_equivalent_gaussian_sigma(jp_template_logp(y, t, H) + jp_log_trials(bank, t, H, N_h));
+}
+
+// Smallest y with sigma >= threshold (bisection); used to screen per-chunk maxima.
+static inline double jp_power_threshold(const jp_template_bank_t* bank, const jp_template_t* t, int H, long N_h, double sig) {
+    double D = 0.5 * H * (H + 1);
+    double lo = 0.0, hi = 2.0 * D * t->s1;
     if (hi <= 0.0) hi = 1.0;
     int guard = 0;
-    while (jp_candidate_sigma(hi, t, harmonic, num_trials) < sigma_threshold && guard < 200) {
-        lo = hi;
-        hi *= 1.5;
-        guard++;
-    }
+    while (jp_candidate_sigma(hi, bank, t, H, N_h) < sig && guard < 200) { lo = hi; hi *= 1.5; guard++; }
     for (int it = 0; it < 60; it++) {
         double mid = 0.5 * (lo + hi);
-        if (jp_candidate_sigma(mid, t, harmonic, num_trials) < sigma_threshold) lo = mid;
-        else hi = mid;
+        if (jp_candidate_sigma(mid, bank, t, H, N_h) < sig) lo = mid; else hi = mid;
     }
-    return lo;  // conservative (slightly low): exact sigma is recomputed for survivors
+    return lo;
 }
 
 /* ------------------------------------------------------------------------- */
-/*  Jerk template generation                                                 */
+/*  FFT (iterative radix-2, double)                                          */
 /* ------------------------------------------------------------------------- */
-//
-// A signal with Fourier-frequency drift r(u) = z u + (w/2) u^2  (u = t/T in [0,1])
-// deposits power in bin r in proportion to the time it spends there
-// (~ 1/|dr/du|).  For w = 0 that profile is flat -> PULSCAN's boxcar.
-// For w != 0 the profile is monotone (with a pile-up at the turning point if
-// there is one), so it is approximated by a "layer cake" of n nested boxcars:
-//
-//      level k (k = 1..n) = boxcar covering every bin whose dwell time is
-//                           > (k-1)/n of the peak dwell time
-//
-// and the kernel is K = sum_k boxcar_k.  Identical levels are merged (weight
-// summed).
-//
-// Sub-bin offset: the signal's starting frequency lies at an unknown fraction
-// delta in [0,1) of a bin, so the dwell in kernel bin b is the time spent in
-// x = r - rmin in [b - delta, b + 1 - delta).  We take the envelope (max over
-// delta) of that, which makes w = 0 exactly PULSCAN's flat boxcar of z+1 bins.
-//
-// Implementation: sample u at M midpoints, histogram x on a fine grid of
-// JP_FINE sub-bins per bin, then slide a unit-width window.  All counts are
-// integers, and the same operation order is used in the Python version, so the
-// templates are identical.
-#define JP_FINE 32
 
-static inline int jp_build_template(double z, double w, int nbox, jp_template_t* t, jp_box_t* boxes_out) {
-    double rmin = 0.0, rmax = z + 0.5 * w;
-    if (rmax < rmin) { double tmp = rmin; rmin = rmax; rmax = tmp; }
-    if (w != 0.0) {
-        double us = -z / w;
-        if (us > 0.0 && us < 1.0) {
-            double rs = z * us + 0.5 * w * us * us;
-            if (rs < rmin) rmin = rs;
-            if (rs > rmax) rmax = rs;
+static inline void jp_fft(double* re, double* im, int n) {
+    for (int i = 1, j = 0; i < n; i++) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) { double t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        double ang = -2.0 * M_PI / len;
+        int h = len >> 1;
+        for (int k = 0; k < h; k++) {
+            double wr = cos(ang * k), wi = sin(ang * k);
+            for (int i = k; i < n; i += len) {
+                int j = i + h;
+                double xr = re[j] * wr - im[j] * wi, xi = re[j] * wi + im[j] * wr;
+                re[j] = re[i] - xr; im[j] = im[i] - xi;
+                re[i] += xr;        im[i] += xi;
+            }
         }
     }
-    double span = rmax - rmin;
-    const int F = JP_FINE;
-    long nf = (long)floor(span * F) + 1;          // fine bins covering [0, span]
-    long M = 8 * nf;
-    if (M < 4096) M = 4096;
-
-    // fine histogram -> prefix counts
-    long* CF = (long*)calloc(nf + 1, sizeof(long));
-    for (long m = 0; m < M; m++) {
-        double u = ((double)m + 0.5) / (double)M;
-        double r = z * u + 0.5 * w * u * u;
-        long f = (long)floor((r - rmin) * F);
-        if (f < 0) f = 0;
-        if (f > nf - 1) f = nf - 1;
-        CF[f + 1] += 1;
-    }
-    for (long f = 0; f < nf; f++) CF[f + 1] += CF[f];
-
-    // envelope over sub-bin offsets
-    int L = (int)floor(span) + 2;
-    long* env = (long*)calloc(L, sizeof(long));
-    for (int b = 0; b < L; b++) {
-        long best = 0;
-        for (int j = 0; j < F; j++) {
-            long s = (long)b * F - j, e = s + F;
-            if (s < 0) s = 0;
-            if (e > nf) e = nf;
-            if (e <= s) continue;
-            long cnt = CF[e] - CF[s];
-            if (cnt > best) best = cnt;
-        }
-        env[b] = best;
-    }
-
-    int first = 0, last = L - 1;
-    while (first < L - 1 && env[first] == 0) first++;
-    while (last > first && env[last] == 0) last--;
-    int length = last - first + 1;
-
-    long hmax = 0;
-    for (int d = first; d <= last; d++) if (env[d] > hmax) hmax = env[d];
-
-    int* q = (int*)malloc(sizeof(int) * length);
-    for (int d = 0; d < length; d++) {
-        int qq = (int)ceil((double)nbox * (double)env[first + d] / (double)hmax - 1e-9);
-        if (qq < 0) qq = 0;
-        if (qq > nbox) qq = nbox;
-        q[d] = qq;
-    }
-
-    // layer-cake decomposition: one boxcar per level (convex hull of the level set)
-    int nb = 0;
-    for (int k = 1; k <= nbox; k++) {
-        int s = -1, e = -1;
-        for (int d = 0; d < length; d++) {
-            if (q[d] >= k) { if (s < 0) s = d; e = d; }
-        }
-        if (s < 0) break;  // levels are nested: nothing above this one either
-        if (nb > 0 && boxes_out[nb - 1].start == s && boxes_out[nb - 1].width == e - s + 1) {
-            boxes_out[nb - 1].weight += 1.0f;
-        } else {
-            boxes_out[nb].start = s;
-            boxes_out[nb].width = e - s + 1;
-            boxes_out[nb].weight = 1.0f;
-            nb++;
-        }
-    }
-
-    t->z = z;
-    t->w = w;
-    t->length = length;
-    t->nbox = nb;
-    // r at mid-observation relative to kernel bin 0 (delta taken as 0.5)
-    t->rmid_offset = (z * 0.5 + 0.5 * w * 0.25) - rmin + 0.5 - (double)first;
-
-    free(q);
-    free(env);
-    free(CF);
-    return nb;
 }
 
-// S1 = sum K, S2 = sum K^2 and length from the boxes
+/* ------------------------------------------------------------------------- */
+/*  Templates                                                                */
+/* ------------------------------------------------------------------------- */
+
+// Kernel moments, distinct values and length, from the boxes
 static inline void jp_template_moments(jp_template_t* t, const jp_box_t* boxes) {
     int L = 0;
-    for (int b = 0; b < t->nbox; b++) {
-        int e = boxes[b].start + boxes[b].width;
-        if (e > L) L = e;
-    }
+    for (int b = 0; b < t->nbox; b++) { int e = boxes[b].start + boxes[b].width; if (e > L) L = e; }
     double* K = (double*)calloc(L > 0 ? L : 1, sizeof(double));
     for (int b = 0; b < t->nbox; b++)
-        for (int d = boxes[b].start; d < boxes[b].start + boxes[b].width; d++)
-            K[d] += boxes[b].weight;
+        for (int d = boxes[b].start; d < boxes[b].start + boxes[b].width; d++) K[d] += boxes[b].weight;
     double s1 = 0.0, s2 = 0.0;
-    for (int d = 0; d < L; d++) { s1 += K[d]; s2 += K[d] * K[d]; }
-    t->s1 = s1;
-    t->s2 = s2;
+    t->nw = 0;
+    for (int d = 0; d < L; d++) {
+        s1 += K[d]; s2 += K[d] * K[d];
+        if (K[d] <= 0.0) continue;
+        int j;
+        for (j = 0; j < t->nw; j++) if (t->wval[j] == K[d]) break;
+        if (j == t->nw && t->nw < JP_MAX_WEIGHTS) { t->wval[j] = K[d]; t->wcnt[j] = 0; t->nw++; }
+        if (j < JP_MAX_WEIGHTS) t->wcnt[j] += 1.0;
+    }
+    t->s1 = s1; t->s2 = s2;
     if (L > t->length) t->length = L;
     free(K);
 }
 
+// Layer cake of levels q[0..n): level k = convex hull of {q >= k}; identical levels merged
+static inline int jp_layer_cake(const int* q, int n, int nbox, jp_box_t* out) {
+    int nb = 0;
+    for (int k = 1; k <= nbox; k++) {
+        int s = -1, e = -1;
+        for (int d = 0; d < n; d++) if (q[d] >= k) { if (s < 0) s = d; e = d; }
+        if (s < 0) break;
+        if (nb > 0 && out[nb - 1].start == s && out[nb - 1].width == e - s + 1) out[nb - 1].weight += 1.0f;
+        else { out[nb].start = s; out[nb].width = e - s + 1; out[nb].weight = 1.0f; nb++; }
+    }
+    return nb;
+}
+
+// Expected power profile of a chirp with mid-observation drift z (bins) and w, averaged over the
+// unknown sub-bin offset:  S_j = integral_{j-1}^{j} |A(f)|^2 df,  f = bin offset from r_mid,
+//   A(f) = int_0^1 exp(2 pi i [z x^2/2 + w x^3/6] - 2 pi i f u) du,  x = u - 1/2.
+// Returns S (malloc'd) for j = j0 .. j0+n-1.
+static inline double* jp_true_profile(double z, double w, int* j0_out, int* n_out) {
+    const int P = 8;  // frequency oversampling (1/8 bin)
+    double maxoff = fabs(z) * 0.5 + fabs(w) * 0.125;
+    int M = 64;
+    while (M < 4.0 * maxoff + 64.0) M <<= 1;
+    int L = M * P;
+    double* re = (double*)calloc(L, sizeof(double));
+    double* im = (double*)calloc(L, sizeof(double));
+    for (int m = 0; m < M; m++) {
+        double x = ((double)m + 0.5) / M - 0.5;
+        double ph = 2.0 * M_PI * (0.5 * z * x * x + w * x * x * x / 6.0);
+        re[m] = cos(ph); im[m] = sin(ph);
+    }
+    jp_fft(re, im, L);
+    // |A|^2 on the fine grid f = k/P, k in (-L/2, L/2]
+    int jlo = -M / 2 + 1, jhi = M / 2 - 1;
+    int n = jhi - jlo + 1;
+    double* S = (double*)calloc(n, sizeof(double));
+    for (int j = jlo; j <= jhi; j++) {
+        double acc = 0.0;
+        for (int s = 0; s <= P; s++) {
+            int k = (j - 1) * P + s;
+            int kk = (k % L + L) % L;
+            double p = re[kk] * re[kk] + im[kk] * im[kk];
+            acc += (s == 0 || s == P) ? 0.5 * p : p;     // trapezoid over [j-1, j]
+        }
+        S[j - jlo] = acc / P;
+    }
+    free(re); free(im);
+    *j0_out = jlo; *n_out = n;
+    return S;
+}
+
+// Build one template. w == 0 -> PULSCAN boxcar (width z+1). Otherwise layer cake of the true profile
+// with the scaling (alpha, rounding offset) that maximises the efficiency against that profile.
+static inline int jp_build_template(double z, double w, int nbox, jp_template_t* t, jp_box_t* boxes_out) {
+    memset(t, 0, sizeof(*t));
+    t->z = z; t->w = w;
+    if (w == 0.0) {
+        int width = (int)floor(z + 1e-9) + 1;
+        boxes_out[0].start = 0; boxes_out[0].width = width; boxes_out[0].weight = (float)nbox;
+        // weight nbox (not 1) keeps the kernel on the same integer scale as the jerk templates;
+        // a constant factor changes neither the statistic nor the sigma
+        t->nbox = 1; t->length = width; t->is_pulscan = 1;
+        t->rmid_offset = 0.5 * z + 0.5;
+        t->eta = 0.0;
+        return 1;
+    }
+    int j0, n;
+    double* S = jp_true_profile(z, w, &j0, &n);
+    double Smax = 0.0, SS = 0.0;
+    for (int i = 0; i < n; i++) { if (S[i] > Smax) Smax = S[i]; SS += S[i] * S[i]; }
+    // trim the far sidelobes
+    int first = 0, last = n - 1;
+    while (first < n - 1 && S[first] < 1e-3 * Smax) first++;
+    while (last > first && S[last] < 1e-3 * Smax) last--;
+    int len = last - first + 1;
+    int* q = (int*)malloc(sizeof(int) * len);
+    jp_box_t tmp[JP_MAX_WEIGHTS];
+    static const double alphas[] = {1.0, 0.85, 0.7, 0.55, 0.4, 0.3};
+    static const double offs[] = {0.5, 0.3};
+    double best_eta = -1.0; int best_nb = 0;
+    jp_box_t best[JP_MAX_WEIGHTS];
+    for (int ia = 0; ia < 6; ia++) for (int io = 0; io < 2; io++) {
+        double scale = alphas[ia] * Smax;
+        for (int d = 0; d < len; d++) {
+            double v = S[first + d] / scale; if (v > 1.0) v = 1.0;
+            int qq = (int)floor(nbox * v + offs[io]);
+            q[d] = qq < 0 ? 0 : (qq > nbox ? nbox : qq);
+        }
+        int nb = jp_layer_cake(q, len, nbox, tmp);
+        if (nb == 0) continue;
+        // efficiency against the full profile
+        double KS = 0.0, KK = 0.0;
+        for (int d = 0; d < len; d++) {
+            double K = 0.0;
+            for (int b = 0; b < nb; b++) if (d >= tmp[b].start && d < tmp[b].start + tmp[b].width) K += tmp[b].weight;
+            KS += K * S[first + d]; KK += K * K;
+        }
+        double eta = KS / sqrt(KK * SS);
+        if (eta > best_eta + 1e-12) { best_eta = eta; best_nb = nb; memcpy(best, tmp, sizeof(jp_box_t) * nb); }
+    }
+    // shift so the kernel starts at bin 0
+    int smin = len;
+    for (int b = 0; b < best_nb; b++) if (best[b].start < smin) smin = best[b].start;
+    for (int b = 0; b < best_nb; b++) { boxes_out[b] = best[b]; boxes_out[b].start -= smin; }
+    int jfirst = j0 + first + smin;   // j of kernel bin 0
+    t->nbox = best_nb;
+    t->length = 0;
+    t->rmid_offset = -(double)jfirst + 0.5;
+    t->eta = best_eta;
+    free(q); free(S);
+    return best_nb;
+}
+
+static inline uint64_t jp_fnv1a(uint64_t h, const void* data, size_t n) {
+    const unsigned char* p = (const unsigned char*)data;
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+static inline uint64_t jp_template_hash(const jp_template_t* t, const jp_box_t* bx) {
+    uint64_t h = 1469598103934665603ULL;
+    for (int b = 0; b < t->nbox; b++) {
+        h = jp_fnv1a(h, &bx[b].start, sizeof(int));
+        h = jp_fnv1a(h, &bx[b].width, sizeof(int));
+        h = jp_fnv1a(h, &bx[b].weight, sizeof(float));
+    }
+    return h;
+}
+
 static inline void jp_bank_finalise(jp_template_bank_t* bank) {
-    bank->max_length = 1;
-    bank->max_nbox = 1;
+    bank->max_length = 1; bank->max_nbox = 1; bank->npulscan = 0;
+    uint64_t h = 1469598103934665603ULL;
     for (int i = 0; i < bank->ntemplates; i++) {
         jp_template_t* t = &bank->templates[i];
         jp_template_moments(t, bank->boxes + t->first_box);
         if (t->length > bank->max_length) bank->max_length = t->length;
         if (t->nbox > bank->max_nbox) bank->max_nbox = t->nbox;
+        bank->npulscan += t->is_pulscan;
+        uint64_t th = jp_template_hash(t, bank->boxes + t->first_box);
+        h = jp_fnv1a(h, &th, sizeof(th));
+        h = jp_fnv1a(h, &t->is_pulscan, sizeof(int));
     }
+    bank->hash = h;
 }
 
-// Build the (z, w) grid:  z = 0, zstep, ... <= zmax ;  w = -wmax, -wmax+wstep, ... <= wmax
+// (z_mid, w) grid: z = 0, zstep, ... <= zmax; w = k*wstep, |k*wstep| <= wmax (always contains w = 0).
+// Templates are built in parallel, then identical kernels are removed (first occurrence kept,
+// PULSCAN rows first so they are never removed in favour of a jerk template).
 static inline int jp_build_template_bank(jp_template_bank_t* bank, int zmax, int zstep, int wmax, int wstep, int nbox) {
-    if (zstep < 1) zstep = 1;
-    if (wstep < 1) wstep = 1;
-    if (nbox < 1) nbox = 1;
+    memset(bank, 0, sizeof(*bank));
     int nz = zmax / zstep + 1;
-    int nw = (wmax > 0) ? (2 * wmax) / wstep + 1 : 1;
-
-    bank->ntemplates = nz * nw;
-    bank->templates = (jp_template_t*)malloc(sizeof(jp_template_t) * bank->ntemplates);
-    bank->boxes = (jp_box_t*)malloc(sizeof(jp_box_t) * (size_t)bank->ntemplates * nbox);
-
-    int tcount = 0, bcount = 0;
-    for (int iz = 0; iz < nz; iz++) {
-        for (int iw = 0; iw < nw; iw++) {
-            double z = (double)(iz * zstep);
-            double w = (wmax > 0) ? (double)(-wmax + iw * wstep) : 0.0;
-            jp_template_t* t = &bank->templates[tcount];
-            t->first_box = bcount;
-            bcount += jp_build_template(z, w, nbox, t, bank->boxes + bcount);
-            tcount++;
-        }
+    int kw = (wmax > 0) ? wmax / wstep : 0;
+    int nw = 2 * kw + 1;
+    int ntot = nz * nw;
+    jp_template_t* T = (jp_template_t*)malloc(sizeof(jp_template_t) * ntot);
+    jp_box_t* B = (jp_box_t*)malloc(sizeof(jp_box_t) * (size_t)ntot * nbox);
+    // order: w = 0 row first (PULSCAN), then w = -kw..kw (skipping 0), z inner
+    #pragma omp parallel for schedule(dynamic, 4)
+    for (int idx = 0; idx < ntot; idx++) {
+        int iw = idx / nz, iz = idx % nz;
+        int k = (iw == 0) ? 0 : ((iw - 1) < kw ? -kw + (iw - 1) : (iw - kw));
+        double z = (double)(iz * zstep), w = (double)(k * wstep);
+        jp_build_template(z, w, nbox, &T[idx], B + (size_t)idx * nbox);
     }
-    bank->nboxes_total = bcount;
-    // independent-trials estimate (v1): PULSCAN's zmax/6.95 (Anderson & Ransom 2018)
-    // times the number of distinct w values searched.
+    bank->templates = (jp_template_t*)malloc(sizeof(jp_template_t) * ntot);
+    bank->boxes = (jp_box_t*)malloc(sizeof(jp_box_t) * (size_t)ntot * nbox);
+    // deduplicate (hash table on kernel hash, collision-checked)
+    size_t cap = 1; while (cap < (size_t)ntot * 2) cap <<= 1;
+    int* table = (int*)malloc(sizeof(int) * cap);
+    for (size_t i = 0; i < cap; i++) table[i] = -1;
+    int nt = 0, nb = 0;
+    for (int idx = 0; idx < ntot; idx++) {
+        jp_template_t* t = &T[idx];
+        jp_box_t* bx = B + (size_t)idx * nbox;
+        uint64_t h = jp_template_hash(t, bx);
+        size_t slot = h & (cap - 1);
+        int dup = 0;
+        while (table[slot] >= 0) {
+            jp_template_t* o = &bank->templates[table[slot]];
+            if (o->nbox == t->nbox && memcmp(bank->boxes + o->first_box, bx, sizeof(jp_box_t) * t->nbox) == 0) { dup = 1; break; }
+            slot = (slot + 1) & (cap - 1);
+        }
+        if (dup) continue;
+        table[slot] = nt;
+        bank->templates[nt] = *t;
+        bank->templates[nt].first_box = nb;
+        memcpy(bank->boxes + nb, bx, sizeof(jp_box_t) * t->nbox);
+        nb += t->nbox; nt++;
+    }
+    free(table); free(T); free(B);
+    bank->ntemplates = nt;
+    bank->nboxes_total = nb;
+    bank->nremoved = ntot - nt;
     double zfac = (double)zmax / 6.95;
-    bank->trials_factor = (zfac > 1.0 ? zfac : 1.0) * (double)nw;
+    bank->analytic_factor = (zfac > 1.0 ? zfac : 1.0) * (double)nw;
     jp_bank_finalise(bank);
-    return bank->ntemplates;
+    return nt;
 }
 
-/* Template file format (text, whitespace separated, '#' comments):
- *   trials_factor <value>
- *   <z> <w> <rmid_offset> <nbox> <start> <width> <weight> [<start> <width> <weight> ...]
- * One template per line. */
+/* Template file format v2 (text, '#' comments):
+ *   jerk_pulscan_bank 2
+ *   trials <H> <per_bin_all> <per_bin_pul>      (optional, one per calibrated harmonic stage)
+ *   <z> <w> <rmid_offset> <is_pulscan> <nbox> [<start> <width> <weight>]*nbox
+ */
 static inline int jp_write_template_bank(const char* filename, const jp_template_bank_t* bank) {
     FILE* f = fopen(filename, "w");
     if (!f) { fprintf(stderr, "Could not open %s for writing\n", filename); return 1; }
-    fprintf(f, "# Jerk PULSCAN template bank v1\n");
-    fprintf(f, "# z w rmid_offset nbox [start width weight]*nbox\n");
-    fprintf(f, "trials_factor %.10g\n", bank->trials_factor);
+    fprintf(f, "# Jerk PULSCAN template bank\n# z_mid w rmid_offset is_pulscan nbox [start width weight]*nbox\n");
+    fprintf(f, "jerk_pulscan_bank 2\n");
+    for (int H = 1; H <= JP_MAX_HARM; H++)
+        if (bank->have_trials[H]) fprintf(f, "trials %d %.10g %.10g\n", H, bank->trials_all[H], bank->trials_pul[H]);
     for (int i = 0; i < bank->ntemplates; i++) {
         const jp_template_t* t = &bank->templates[i];
-        fprintf(f, "%.6f %.6f %.9f %d", t->z, t->w, t->rmid_offset, t->nbox);
+        fprintf(f, "%.6f %.6f %.9f %d %d", t->z, t->w, t->rmid_offset, t->is_pulscan, t->nbox);
         for (int b = 0; b < t->nbox; b++) {
             const jp_box_t* bx = &bank->boxes[t->first_box + b];
             fprintf(f, " %d %d %.6f", bx->start, bx->width, bx->weight);
@@ -421,29 +556,38 @@ static inline int jp_write_template_bank(const char* filename, const jp_template
 }
 
 static inline int jp_read_template_bank(const char* filename, jp_template_bank_t* bank) {
+    memset(bank, 0, sizeof(*bank));
     FILE* f = fopen(filename, "r");
     if (!f) { fprintf(stderr, "Could not open template file %s\n", filename); return 1; }
     char* line = (char*)malloc(JP_MAX_LINE);
     int cap_t = 1024, cap_b = 4096;
     bank->templates = (jp_template_t*)malloc(sizeof(jp_template_t) * cap_t);
     bank->boxes = (jp_box_t*)malloc(sizeof(jp_box_t) * cap_b);
-    bank->ntemplates = 0;
-    bank->nboxes_total = 0;
-    bank->trials_factor = -1.0;
+    int v2 = 0;
     while (fgets(line, JP_MAX_LINE, f)) {
         char* p = line;
         while (*p == ' ' || *p == '\t') p++;
         if (*p == '#' || *p == '\n' || *p == '\0') continue;
-        if (strncmp(p, "trials_factor", 13) == 0) { bank->trials_factor = atof(p + 13); continue; }
+        if (strncmp(p, "jerk_pulscan_bank", 17) == 0) { v2 = 1; continue; }
+        if (strncmp(p, "trials_factor", 13) == 0) { bank->analytic_factor = atof(p + 13); bank->trials_mode = 1; continue; }
+        if (strncmp(p, "trials ", 7) == 0) {
+            int H; double a, b;
+            if (sscanf(p + 7, "%d %lf %lf", &H, &a, &b) == 3 && H >= 1 && H <= JP_MAX_HARM) {
+                bank->trials_all[H] = a; bank->trials_pul[H] = b; bank->have_trials[H] = 1;
+            }
+            continue;
+        }
         if (bank->ntemplates == cap_t) { cap_t *= 2; bank->templates = (jp_template_t*)realloc(bank->templates, sizeof(jp_template_t) * cap_t); }
         jp_template_t* t = &bank->templates[bank->ntemplates];
+        memset(t, 0, sizeof(*t));
         char* end;
         t->z = strtod(p, &end); p = end;
         t->w = strtod(p, &end); p = end;
         t->rmid_offset = strtod(p, &end); p = end;
+        if (v2) { t->is_pulscan = (int)strtol(p, &end, 10); p = end; }
+        else t->is_pulscan = (t->w == 0.0);
         t->nbox = (int)strtol(p, &end, 10); p = end;
         t->first_box = bank->nboxes_total;
-        t->length = 0;
         for (int b = 0; b < t->nbox; b++) {
             if (bank->nboxes_total == cap_b) { cap_b *= 2; bank->boxes = (jp_box_t*)realloc(bank->boxes, sizeof(jp_box_t) * cap_b); }
             jp_box_t* bx = &bank->boxes[bank->nboxes_total++];
@@ -460,29 +604,29 @@ static inline int jp_read_template_bank(const char* filename, jp_template_bank_t
     free(line);
     fclose(f);
     if (bank->ntemplates == 0) { fprintf(stderr, "No templates found in %s\n", filename); return 1; }
-    if (bank->trials_factor <= 0.0) bank->trials_factor = (double)bank->ntemplates;
+    if (bank->trials_mode == 1 && bank->analytic_factor <= 0.0) bank->analytic_factor = (double)bank->ntemplates;
     jp_bank_finalise(bank);
     return 0;
 }
 
 static inline void jp_free_template_bank(jp_template_bank_t* bank) {
-    free(bank->templates);
-    free(bank->boxes);
-    bank->templates = NULL;
-    bank->boxes = NULL;
+    free(bank->templates); free(bank->boxes);
+    bank->templates = NULL; bank->boxes = NULL;
 }
 
 static inline void jp_print_bank_summary(const jp_template_bank_t* bank) {
     double mean_nbox = (double)bank->nboxes_total / bank->ntemplates;
-    printf("Template bank:              %d templates, %d boxcars (mean %.2f, max %d per template), max kernel length %d bins\n",
-           bank->ntemplates, bank->nboxes_total, mean_nbox, bank->max_nbox, bank->max_length);
+    double eta = 0.0; int ne = 0;
+    for (int i = 0; i < bank->ntemplates; i++) if (!bank->templates[i].is_pulscan && bank->templates[i].eta > 0) { eta += bank->templates[i].eta; ne++; }
+    printf("Template bank:              %d templates (%d PULSCAN boxcars, %d duplicates removed), %d boxcars (mean %.2f, max %d), max kernel length %d bins\n",
+           bank->ntemplates, bank->npulscan, bank->nremoved, bank->nboxes_total, mean_nbox, bank->max_nbox, bank->max_length);
+    if (ne) printf("Mean jerk-template efficiency vs true response: %.3f\n", eta / ne);
 }
 
 /* ------------------------------------------------------------------------- */
 /*  Input: .inf / .fft, normalisation, decimation                            */
 /* ------------------------------------------------------------------------- */
 
-// Returns tsamp in seconds (0 on failure)
 static inline double jp_read_tsamp_from_inf(const char* fftfile) {
     size_t n = strlen(fftfile);
     char* inf = (char*)malloc(n + 5);
@@ -509,7 +653,6 @@ static inline double jp_read_tsamp_from_inf(const char* fftfile) {
     return tsamp;
 }
 
-// Read interleaved complex float32 .fft file. Returns number of complex bins.
 static inline float* jp_read_fft(const char* filepath, long* num_complex) {
     FILE* f = fopen(filepath, "rb");
     if (!f) { perror("Error opening file"); return NULL; }
@@ -517,11 +660,11 @@ static inline float* jp_read_fft(const char* filepath, long* num_complex) {
     long filesize = ftell(f);
     fseek(f, 0, SEEK_SET);
     size_t num_floats = filesize / sizeof(float);
-    float* data = (float*)malloc(sizeof(float) * num_floats);
+    float* data = (float*)malloc(sizeof(float) * (num_floats ? num_floats : 1));
     size_t n = fread(data, sizeof(float), num_floats, f);
     fclose(f);
-    if (n % 2 != 0) {
-        fprintf(stderr, "Data file does not contain an even number of floats\n");
+    if (n % 2 != 0 || n == 0) {
+        fprintf(stderr, "Data file is empty or does not contain an even number of floats\n");
         free(data);
         return NULL;
     }
@@ -530,7 +673,6 @@ static inline float* jp_read_fft(const char* filepath, long* num_complex) {
 }
 
 #define JP_ELEM_SWAP(a,b) { float t_=(a);(a)=(b);(b)=t_; }
-// Quickselect lower median (Numerical Recipes, as in PULSCAN). Reorders arr.
 static inline float jp_median(float arr[], long n) {
     long low = 0, high = n - 1, median = (low + high) / 2, middle, ll, hh;
     for (;;) {
@@ -570,8 +712,6 @@ static inline void jp_normalize_chunk(float* chunk, long n, float* scratch) {
         for (long i = 0; i < n; i++) chunk[i] = (chunk[i] - median) / mad;
 }
 
-// PULSCAN CPU normalisation: per chunk median/MAD of real and imaginary parts
-// separately, then |X|^2. DC bin set to 0.
 static inline float* jp_normalised_powers(const float* data, long N, long chunk_size) {
     float* P = (float*)malloc(sizeof(float) * N);
     long nchunks = (N + chunk_size - 1) / chunk_size;
@@ -593,10 +733,7 @@ static inline float* jp_normalised_powers(const float* data, long N, long chunk_
     return P;
 }
 
-// Harmonic "decimation" sum, generalising PULSCAN:
-//   X_j = sum_{h=1..H} sum_{k=0..h-1} P[h*j + k],   j < N/H
-// A signal drifting z bins at the fundamental drifts z bins in X for every
-// harmonic, so the same jerk template is valid for all harmonic stages.
+// X_j = sum_{h=1..H} sum_{k=0..h-1} P[h*j + k],  j < N/H
 static inline float* jp_harmonic_sum(const float* P, long N, int H, long* N_h) {
     long n = N / H;
     float* X = (float*)malloc(sizeof(float) * (n > 0 ? n : 1));
@@ -615,6 +752,153 @@ static inline float* jp_harmonic_sum(const float* P, long N, int H, long* N_h) {
 }
 
 /* ------------------------------------------------------------------------- */
+/*  Trials calibration on simulated noise                                    */
+/* ------------------------------------------------------------------------- */
+//
+// Normalised powers of white noise are i.i.d. exponential with mean 2. We generate
+// JP_CAL_BINS of them, apply the same harmonic decimation, run the real search
+// (callback) and take, per chunk, the smallest single-trial p over (a) all templates and
+// (b) the PULSCAN templates. Under H0 that minimum is Beta(1, N_chunk); the MLE
+// N_chunk / chunkwidth is the number of independent trials per bin.
+//
+// Correlated searches have a per-bin trial count that grows slowly towards the far tail.
+// We therefore also take minima over groups of 1, 2, 4, ... chunks (smaller p) and use the
+// largest per-bin count found (conservative), times a safety factor JP_CAL_SAFETY.
+
+#define JP_CAL_BINS (1L << 23)
+#define JP_CAL_CHUNK 32768
+#define JP_CAL_SAFETY 1.5
+
+// search callback: fill best_y[t * nchunks + c] with max over chunk c of template t's output
+typedef void (*jp_search_fn)(const float* X, long N_h, int H, int chunkwidth, long nchunks, double* best_y, void* ctx);
+
+static inline uint64_t jp_splitmix(uint64_t* s) {
+    uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static inline double jp_mle_trials_per_bin(const double* minlogp, long n, int group, long chunkwidth) {
+    // minima over groups of `group` consecutive chunks
+    long ng = n / group;
+    if (ng < 4) return -1.0;
+    double acc = 0.0;
+    for (long g = 0; g < ng; g++) {
+        double m = 0.0;
+        for (int i = 0; i < group; i++) if (minlogp[g * group + i] < m) m = minlogp[g * group + i];
+        acc += log1p(-exp(m));
+    }
+    double Ng = -(double)ng / acc;
+    return Ng / ((double)group * chunkwidth);
+}
+
+static inline void jp_calibrate_trials(jp_template_bank_t* bank, int numharm, jp_search_fn search, void* ctx, int verbose) {
+    long N = JP_CAL_BINS;
+    float* P = (float*)malloc(sizeof(float) * N);
+    #pragma omp parallel for
+    for (long blk = 0; blk < N / 4096; blk++) {
+        uint64_t s = 0x5EED0000ULL + (uint64_t)blk * 7919ULL;
+        for (long i = blk * 4096; i < (blk + 1) * 4096; i++) {
+            double u = ((jp_splitmix(&s) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+            P[i] = (float)(-2.0 * log(u));
+        }
+    }
+    P[0] = 0.0f;
+    for (int H = 1; H <= numharm; H++) {
+        if (bank->have_trials[H]) continue;
+        long N_h;
+        float* Xs = jp_harmonic_sum(P, N, H, &N_h);
+        long nchunks = N_h / JP_CAL_CHUNK;                  // full chunks only
+        float* X = (float*)calloc(N_h + bank->max_length + 1, sizeof(float));
+        memcpy(X, Xs, sizeof(float) * N_h); free(Xs);
+        double* best = (double*)malloc(sizeof(double) * (size_t)bank->ntemplates * nchunks);
+        search(X, nchunks * JP_CAL_CHUNK, H, JP_CAL_CHUNK, nchunks, best, ctx);
+        double* minall = (double*)malloc(sizeof(double) * nchunks);
+        double* minpul = (double*)malloc(sizeof(double) * nchunks);
+        for (long c = 0; c < nchunks; c++) { minall[c] = 0.0; minpul[c] = 0.0; }
+        #pragma omp parallel for schedule(dynamic)
+        for (long c = 0; c < nchunks; c++) {
+            double ma = 0.0, mp = 0.0;
+            for (int t = 0; t < bank->ntemplates; t++) {
+                double lp = jp_template_logp(best[(size_t)t * nchunks + c], &bank->templates[t], H);
+                if (lp < ma) ma = lp;
+                if (bank->templates[t].is_pulscan && lp < mp) mp = lp;
+            }
+            minall[c] = ma; minpul[c] = mp;
+        }
+        double ta = 0.0, tp = 0.0;
+        for (int g = 1; g <= 16; g <<= 1) {
+            double a = jp_mle_trials_per_bin(minall, nchunks, g, JP_CAL_CHUNK);
+            double p = jp_mle_trials_per_bin(minpul, nchunks, g, JP_CAL_CHUNK);
+            if (verbose) printf("  calibration H=%d, groups of %2d chunks: trials/bin all %.2f, PULSCAN-only %.2f\n", H, g, a, p);
+            if (a > ta) ta = a;
+            if (p > tp) tp = p;
+        }
+        bank->trials_all[H] = ta * JP_CAL_SAFETY;
+        bank->trials_pul[H] = (bank->npulscan ? tp : ta) * JP_CAL_SAFETY;
+        bank->have_trials[H] = 1;
+        free(minall); free(minpul); free(best); free(X);
+    }
+    free(P);
+}
+
+// Cache file: one line per (bank hash, H):  <hash> <H> <all> <pul>
+static inline void jp_cache_path(char* out, size_t n) {
+    const char* env = getenv("JERK_PULSCAN_CACHE");
+    if (env && *env) { snprintf(out, n, "%s", env); return; }
+    const char* home = getenv("HOME");
+    char dir[2048];
+    snprintf(dir, sizeof(dir), "%s/.cache", home ? home : ".");
+    mkdir(dir, 0755);
+    snprintf(dir, sizeof(dir), "%s/.cache/jerk_pulscan", home ? home : ".");
+    mkdir(dir, 0755);
+    snprintf(out, n, "%s/trials_v2.txt", dir);
+}
+
+static inline void jp_cache_load(jp_template_bank_t* bank, int numharm) {
+    char path[4096]; jp_cache_path(path, sizeof(path));
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+    unsigned long long h; int H; double a, p;
+    while (fscanf(f, "%llx %d %lf %lf", &h, &H, &a, &p) == 4)
+        if ((uint64_t)h == bank->hash && H >= 1 && H <= numharm && !bank->have_trials[H]) {
+            bank->trials_all[H] = a; bank->trials_pul[H] = p; bank->have_trials[H] = 1;
+        }
+    fclose(f);
+}
+
+static inline void jp_cache_store(const jp_template_bank_t* bank, int numharm) {
+    char path[4096]; jp_cache_path(path, sizeof(path));
+    FILE* f = fopen(path, "a");
+    if (!f) return;
+    for (int H = 1; H <= numharm; H++)
+        if (bank->have_trials[H]) fprintf(f, "%016llx %d %.10g %.10g\n", (unsigned long long)bank->hash, H, bank->trials_all[H], bank->trials_pul[H]);
+    fclose(f);
+}
+
+// Make sure trials are known for H = 1..numharm (template file, cache, or calibrate now)
+static inline void jp_ensure_trials(jp_template_bank_t* bank, int numharm, jp_search_fn search, void* ctx, int recalibrate) {
+    if (bank->trials_mode == 1) return;
+    if (recalibrate) for (int H = 1; H <= numharm; H++) bank->have_trials[H] = 0;
+    else jp_cache_load(bank, numharm);
+    int missing = 0;
+    for (int H = 1; H <= numharm; H++) if (!bank->have_trials[H]) missing = 1;
+    if (!missing) return;
+    printf("Calibrating the number of independent trials on simulated noise (one-off, cached)...\n");
+    jp_calibrate_trials(bank, numharm, search, ctx, 1);
+    jp_cache_store(bank, numharm);
+}
+
+static inline void jp_print_trials(const jp_template_bank_t* bank, int numharm) {
+    if (bank->trials_mode == 1) { printf("Trials per bin (PULSCAN analytic, v1): %.1f\n", bank->analytic_factor); return; }
+    for (int H = 1; H <= numharm; H++)
+        printf("Trials per bin, harmonic %2d: all templates %.2f, PULSCAN templates %.2f%s\n", H,
+               bank->trials_all[H], bank->trials_pul[H],
+               (bank->npulscan > 0 && bank->npulscan < bank->ntemplates) ? " (x2 for two looks)" : "");
+}
+
+/* ------------------------------------------------------------------------- */
 /*  Output                                                                   */
 /* ------------------------------------------------------------------------- */
 
@@ -625,11 +909,13 @@ static inline int jp_compare_candidates_sigma(const void* a, const void* b) {
     if (A->sigma < B->sigma) return 1;
     if (A->r < B->r) return -1;
     if (A->r > B->r) return 1;
-    return 0;
+    if (A->template_id < B->template_id) return -1;
+    if (A->template_id > B->template_id) return 1;
+    return A->harmonic - B->harmonic;
 }
 
 static inline void jp_output_filename(char* out, size_t outlen, const char* fftfile, const char* tag,
-                               int zmax, int wmax, int numharm, int nbox) {
+                                      int zmax, int wmax, int numharm, int nbox) {
     size_t n = strlen(fftfile);
     if (n >= 4 && strcmp(fftfile + n - 4, ".fft") == 0) n -= 4;
     snprintf(out, outlen, "%.*s_JERK_ZMAX_%d_WMAX_%d_NUMHARM_%d_NBOX_%d_%s.jpulscand",
@@ -659,6 +945,37 @@ static inline int jp_write_candidates(const char* filename, jp_candidate_t* cand
     return 0;
 }
 
+/* ------------------------------------------------------------------------- */
+/*  Argument checks shared by both front ends                                 */
+/* ------------------------------------------------------------------------- */
+
+static inline int jp_check_args(int zmax, int zstep, int wmax, int wstep, int nbox, int numharm, int chunkwidth) {
+    if (zmax < 0)  { printf("ERROR: -zmax must be >= 0\n"); return 1; }
+    if (wmax < 0)  { printf("ERROR: -wmax must be >= 0\n"); return 1; }
+    if (zstep < 1) { printf("ERROR: -zstep must be >= 1\n"); return 1; }
+    if (wstep < 1) { printf("ERROR: -wstep must be >= 1\n"); return 1; }
+    if (nbox < 1 || nbox > JP_MAX_WEIGHTS) { printf("ERROR: -nbox must be between 1 and %d\n", JP_MAX_WEIGHTS); return 1; }
+    if (numharm < 1 || numharm > JP_MAX_HARM) { printf("ERROR: -numharm must be between 1 and %d\n", JP_MAX_HARM); return 1; }
+    if (chunkwidth < 1) { printf("ERROR: -chunkwidth must be >= 1\n"); return 1; }
+    return 0;
+}
+
+static inline int jp_check_unknown_args(int argc, char* argv[], const char* const* known) {
+    for (int i = 2; i < argc; i++) {
+        if (argv[i][0] != '-') continue;
+        int ok = 0;
+        for (int k = 0; known[k]; k++) if (strcmp(argv[i], known[k]) == 0) { ok = 1; break; }
+        if (!ok) {
+            // allow negative numbers as values
+            char* end; strtod(argv[i], &end);
+            if (*end == '\0') continue;
+            printf("ERROR: unknown option %s\n", argv[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static const char* jerk_pulscan_frame __attribute__((unused)) =
 "    .          .     .     *        .   .   .     .\n"
 "         " BOLD "___________      . __" RESET " .  .   *  .   .  .  .     .\n"
@@ -667,7 +984,7 @@ static const char* jerk_pulscan_frame __attribute__((unused)) =
 " .          " BOLD "_  ____/ /_/ / (__  ) /__/ /_/ / / / /" RESET " .  *     . \n"
 "       .    " BOLD "/_/ *  \\__,_/_/____/\\___/\\__,_/_/ /_/" RESET "    \n"
 "    *    +     .     .     . +     .     +   .      *   +\n"
-"                 " BOLD "J E R K" RESET "   (recursive boxcar)\n"
+"                 " BOLD "J E R K" RESET "   v" JP_VERSION "   (recursive boxcar)\n"
 "  Based on PULSCAN: J. White, K. Adamek, J. Roy, S. Ransom, W. Armour 2023\n\n";
 
 #endif // JERK_COMMON_H

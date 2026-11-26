@@ -1,16 +1,20 @@
-# Makefile for Jerk PULSCAN
+# Makefile for Jerk PULSCAN v2
 #
 #   make cpu          -> ./jerk_pulscan       (C + OpenMP)
-#   make gpu          -> ./jerk_pulscan_gpu   (CUDA; set ARCH, e.g. make gpu ARCH=sm_90)
+#   make gpu          -> ./jerk_pulscan_gpu   (CUDA; set ARCH, e.g. make gpu ARCH=sm_80)
 #   make all          -> both
 #   python3 jerk_pulscan.py ...               (Python reference, needs numpy + scipy)
+#
+# ARCH defaults to "native" (needs CUDA >= 11.6); older toolkits: ARCH=sm_75 etc.
+# MARCH=-march=native tunes the CPU build for this machine; set MARCH= for portable binaries.
 
 CC    ?= gcc
 NVCC  ?= nvcc
 ARCH  ?= native
+MARCH ?= -march=native
 
-CFLAGS     = -O3 -Wall -fopenmp
-NVCC_FLAGS = -O3 -arch=$(ARCH) --use_fast_math -lineinfo -Xcompiler "-O3 -fopenmp" -lgomp
+CFLAGS     = -O3 $(MARCH) -Wall -Wextra -fopenmp
+NVCC_FLAGS = -O3 -arch=$(ARCH) --use_fast_math -lineinfo -Xcompiler "-O3 $(MARCH) -fopenmp" -lgomp
 
 all: cpu gpu
 
