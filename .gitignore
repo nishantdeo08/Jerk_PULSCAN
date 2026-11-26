@@ -1,0 +1,12 @@
+jerk_pulscan
+jerk_pulscan_gpu
+*.o
+__pycache__/
+*.pyc
+*.fft
+*.inf
+*.dat
+*.jpulscand
+*.pulscand
+*Zone.Identifier
+testing/data/
