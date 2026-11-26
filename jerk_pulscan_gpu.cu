@@ -379,7 +379,7 @@ int main(int argc, char* argv[]) {
     gpu_upload_bank(&bank, &gb);
 
     tc = std::chrono::high_resolution_clock::now();
-    jp_ensure_trials(&bank, numharm, gpu_search_cb, &gb, recal);
+    jp_ensure_trials(&bank, numharm, gpu_search_cb, &gb, recal, cpunorm ? norm_chunk : 0);
     jp_print_trials(&bank, numharm);
     if (ms_since(tc) > 50) printf("Trials calibration took:                %f ms\n", ms_since(tc));
     if (dump_file) {

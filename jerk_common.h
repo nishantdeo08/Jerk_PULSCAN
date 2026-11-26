@@ -751,12 +751,52 @@ static inline float* jp_harmonic_sum(const float* P, long N, int H, long* N_h) {
     return X;
 }
 
+
+// Host emulation of the GPU median-of-medians normalisation (4096-bin blocks, groups of 4,
+// mean of the middle two, MAD scale corrected to 1.4210). Used to calibrate the GPU default path.
+#define JP_MOM_MAD_SCALE 1.4210f
+static inline void jp_mom_block(float* x) {
+    float a[4096], m[4096];
+    memcpy(a, x, sizeof(a));
+    for (int up = 1024; up > 0; up >>= 2)
+        for (int l = 0; l < up; l++) {
+            float v0 = a[l], v1 = a[l + up], v2 = a[l + 2 * up], v3 = a[l + 3 * up];
+            float mn = fminf(fminf(fminf(v0, v1), v2), v3), mx = fmaxf(fmaxf(fmaxf(v0, v1), v2), v3);
+            a[l] = (v0 + v1 + v2 + v3 - mn - mx) * 0.5f;
+        }
+    float med = a[0];
+    for (int i = 0; i < 4096; i++) m[i] = fabsf(x[i] - med);
+    for (int up = 1024; up > 0; up >>= 2)
+        for (int l = 0; l < up; l++) {
+            float v0 = m[l], v1 = m[l + up], v2 = m[l + 2 * up], v3 = m[l + 3 * up];
+            float mn = fminf(fminf(fminf(v0, v1), v2), v3), mx = fmaxf(fmaxf(fmaxf(v0, v1), v2), v3);
+            m[l] = (v0 + v1 + v2 + v3 - mn - mx) * 0.5f;
+        }
+    float mad = m[0] * JP_MOM_MAD_SCALE;
+    for (int i = 0; i < 4096; i++) x[i] = (x[i] - med) / mad;
+}
+
+static inline float* jp_mom_normalised_powers(const float* data, long N) {
+    float* P = (float*)malloc(sizeof(float) * N);
+    #pragma omp parallel for
+    for (long b = 0; b < N / 4096; b++) {
+        float re[4096], im[4096];
+        for (int i = 0; i < 4096; i++) { re[i] = data[2 * (b * 4096 + i)]; im[i] = data[2 * (b * 4096 + i) + 1]; }
+        jp_mom_block(re); jp_mom_block(im);
+        for (int i = 0; i < 4096; i++) P[b * 4096 + i] = re[i] * re[i] + im[i] * im[i];
+    }
+    P[0] = 0.0f;
+    return P;
+}
+
 /* ------------------------------------------------------------------------- */
 /*  Trials calibration on simulated noise                                    */
 /* ------------------------------------------------------------------------- */
 //
-// Normalised powers of white noise are i.i.d. exponential with mean 2. We generate
-// JP_CAL_BINS of them, apply the same harmonic decimation, run the real search
+// We generate JP_CAL_BINS bins of complex white Gaussian noise, normalise them with the
+// same method as the data (median/MAD per chunk, or the GPU median-of-medians: the scale
+// estimate's own noise widens the tail of wide kernels and must be included), apply the
+// same harmonic decimation, run the real search
 // (callback) and take, per chunk, the smallest single-trial p over (a) all templates and
 // (b) the PULSCAN templates. Under H0 that minimum is Beta(1, N_chunk); the MLE
 // N_chunk / chunkwidth is the number of independent trials per bin.
@@ -793,18 +833,23 @@ static inline double jp_mle_trials_per_bin(const double* minlogp, long n, int gr
     return Ng / ((double)group * chunkwidth);
 }
 
-static inline void jp_calibrate_trials(jp_template_bank_t* bank, int numharm, jp_search_fn search, void* ctx, int verbose) {
+static inline void jp_calibrate_trials(jp_template_bank_t* bank, int numharm, jp_search_fn search, void* ctx, int verbose, long norm_chunk) {
     long N = JP_CAL_BINS;
-    float* P = (float*)malloc(sizeof(float) * N);
+    // complex white Gaussian noise, normalised exactly as the search will normalise real data
+    float* raw = (float*)malloc(sizeof(float) * 2 * N);
     #pragma omp parallel for
     for (long blk = 0; blk < N / 4096; blk++) {
         uint64_t s = 0x5EED0000ULL + (uint64_t)blk * 7919ULL;
         for (long i = blk * 4096; i < (blk + 1) * 4096; i++) {
-            double u = ((jp_splitmix(&s) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-            P[i] = (float)(-2.0 * log(u));
+            double u1 = ((jp_splitmix(&s) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+            double u2 = ((jp_splitmix(&s) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+            double r = sqrt(-2.0 * log(u1));
+            raw[2 * i] = (float)(r * cos(2.0 * M_PI * u2));
+            raw[2 * i + 1] = (float)(r * sin(2.0 * M_PI * u2));
         }
     }
-    P[0] = 0.0f;
+    float* P = (norm_chunk > 0) ? jp_normalised_powers(raw, N, norm_chunk) : jp_mom_normalised_powers(raw, N);
+    free(raw);
     for (int H = 1; H <= numharm; H++) {
         if (bank->have_trials[H]) continue;
         long N_h;
@@ -856,38 +901,44 @@ static inline void jp_cache_path(char* out, size_t n) {
     snprintf(out, n, "%s/trials_v2.txt", dir);
 }
 
-static inline void jp_cache_load(jp_template_bank_t* bank, int numharm) {
+static inline uint64_t jp_cache_key(const jp_template_bank_t* bank, long norm_chunk) {
+    return jp_fnv1a(bank->hash, &norm_chunk, sizeof(norm_chunk));
+}
+
+static inline void jp_cache_load(jp_template_bank_t* bank, int numharm, long norm_chunk) {
+    uint64_t key = jp_cache_key(bank, norm_chunk);
     char path[4096]; jp_cache_path(path, sizeof(path));
     FILE* f = fopen(path, "r");
     if (!f) return;
     unsigned long long h; int H; double a, p;
     while (fscanf(f, "%llx %d %lf %lf", &h, &H, &a, &p) == 4)
-        if ((uint64_t)h == bank->hash && H >= 1 && H <= numharm && !bank->have_trials[H]) {
+        if ((uint64_t)h == key && H >= 1 && H <= numharm && !bank->have_trials[H]) {
             bank->trials_all[H] = a; bank->trials_pul[H] = p; bank->have_trials[H] = 1;
         }
     fclose(f);
 }
 
-static inline void jp_cache_store(const jp_template_bank_t* bank, int numharm) {
+static inline void jp_cache_store(const jp_template_bank_t* bank, int numharm, long norm_chunk) {
     char path[4096]; jp_cache_path(path, sizeof(path));
     FILE* f = fopen(path, "a");
     if (!f) return;
     for (int H = 1; H <= numharm; H++)
-        if (bank->have_trials[H]) fprintf(f, "%016llx %d %.10g %.10g\n", (unsigned long long)bank->hash, H, bank->trials_all[H], bank->trials_pul[H]);
+        if (bank->have_trials[H]) fprintf(f, "%016llx %d %.10g %.10g\n", (unsigned long long)jp_cache_key(bank, norm_chunk), H, bank->trials_all[H], bank->trials_pul[H]);
     fclose(f);
 }
 
 // Make sure trials are known for H = 1..numharm (template file, cache, or calibrate now)
-static inline void jp_ensure_trials(jp_template_bank_t* bank, int numharm, jp_search_fn search, void* ctx, int recalibrate) {
+// norm_chunk > 0: CPU median/MAD normalisation with that chunk size; 0: GPU median-of-medians
+static inline void jp_ensure_trials(jp_template_bank_t* bank, int numharm, jp_search_fn search, void* ctx, int recalibrate, long norm_chunk) {
     if (bank->trials_mode == 1) return;
     if (recalibrate) for (int H = 1; H <= numharm; H++) bank->have_trials[H] = 0;
-    else jp_cache_load(bank, numharm);
+    else jp_cache_load(bank, numharm, norm_chunk);
     int missing = 0;
     for (int H = 1; H <= numharm; H++) if (!bank->have_trials[H]) missing = 1;
     if (!missing) return;
     printf("Calibrating the number of independent trials on simulated noise (one-off, cached)...\n");
-    jp_calibrate_trials(bank, numharm, search, ctx, 1);
-    jp_cache_store(bank, numharm);
+    jp_calibrate_trials(bank, numharm, search, ctx, 1, norm_chunk);
+    jp_cache_store(bank, numharm, norm_chunk);
 }
 
 static inline void jp_print_trials(const jp_template_bank_t* bank, int numharm) {

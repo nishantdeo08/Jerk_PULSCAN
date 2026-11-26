@@ -7,7 +7,9 @@
 // so each boxcar costs two reads whatever its width. The maximum of y over each chunk
 // of -chunkwidth bins is kept for every template, as in PULSCAN.
 //
-// v2: the chunk is processed in cache-sized sub-blocks (C and y stay in L1/L2).
+// v2: the chunk is processed in cache-sized sub-blocks (C and y stay in L1/L2), and the
+// running sums are float32 with the mean removed first (as on the GPU), which doubles the
+// SIMD width. Candidates agree with the float64 Python reference to |dsigma| <= 1e-4.
 //
 // Based on PULSCAN by J. White et al. (2023)
 
@@ -60,35 +62,35 @@ static void cpu_search(const float* X, long N_h, int chunkwidth, long nchunks, c
                        double* best_y, long* best_i) {
     const int Lmax = bank->max_length;
     const int nt = bank->ntemplates;
+    // mean of X (2D) removed before the running sum, as on the GPU, so float32 is precise enough
+    double mean = 0.0; { long n = N_h < 1000000 ? N_h : 1000000; for (long i = 0; i < n; i++) mean += X[i]; mean /= (n ? n : 1); }
+    const float off = (float)mean;
     #pragma omp parallel
     {
-        double* C = (double*)malloc(sizeof(double) * (chunkwidth + Lmax + 1));
-        double* y = (double*)malloc(sizeof(double) * BLK);
+        float* C = (float*)malloc(sizeof(float) * (BLK + Lmax + 1));
+        float* y = (float*)malloc(sizeof(float) * BLK);
         #pragma omp for schedule(dynamic)
         for (long c = 0; c < nchunks; c++) {
             long base = c * chunkwidth;
             int cw = (base + chunkwidth <= N_h) ? chunkwidth : (int)(N_h - base);
-            C[0] = 0.0;
-            for (int j = 0; j < cw + Lmax; j++) C[j + 1] = C[j] + (double)X[base + j];
             for (int t = 0; t < nt; t++) { best_y[(size_t)t * nchunks + c] = -INFINITY; if (best_i) best_i[(size_t)t * nchunks + c] = base; }
             for (int i0 = 0; i0 < cw; i0 += BLK) {
                 const int n = (cw - i0 < BLK) ? cw - i0 : BLK;
+                C[0] = 0.0f;
+                for (int j = 0; j < n + Lmax; j++) C[j + 1] = C[j] + (X[base + i0 + j] - off);
                 for (int t = 0; t < nt; t++) {
                     const jp_template_t* tp = &bank->templates[t];
                     const jp_box_t* bx = bank->boxes + tp->first_box;
-                    {   // first box initialises y
-                        const double a = (double)bx[0].weight;
-                        const double* Cs = C + i0 + bx[0].start;
-                        const double* Ce = Cs + bx[0].width;
-                        for (int i = 0; i < n; i++) y[i] = a * (Ce[i] - Cs[i]);
-                    }
-                    for (int b = 1; b < tp->nbox; b++) {
-                        const double a = (double)bx[b].weight;
-                        const double* Cs = C + i0 + bx[b].start;
-                        const double* Ce = Cs + bx[b].width;
+                    float bias = 0.0f;
+                    for (int b = 0; b < tp->nbox; b++) bias += bx[b].weight * off * (float)bx[b].width;
+                    for (int i = 0; i < n; i++) y[i] = bias;
+                    for (int b = 0; b < tp->nbox; b++) {
+                        const float a = bx[b].weight;
+                        const float* Cs = C + bx[b].start;
+                        const float* Ce = Cs + bx[b].width;
                         for (int i = 0; i < n; i++) y[i] += a * (Ce[i] - Cs[i]);
                     }
-                    double m = best_y[(size_t)t * nchunks + c];
+                    float m = (float)best_y[(size_t)t * nchunks + c];
                     int mi = -1;
                     for (int i = 0; i < n; i++) if (y[i] > m) { m = y[i]; mi = i; }
                     if (mi >= 0) {
@@ -98,8 +100,7 @@ static void cpu_search(const float* X, long N_h, int chunkwidth, long nchunks, c
                 }
             }
         }
-        free(C);
-        free(y);
+        free(C); free(y);
     }
 }
 
@@ -154,7 +155,7 @@ int main(int argc, char* argv[]) {
 
     cpu_ctx_t ctx = { &bank };
     t0 = omp_get_wtime();
-    jp_ensure_trials(&bank, numharm, cpu_search_cb, &ctx, recal);
+    jp_ensure_trials(&bank, numharm, cpu_search_cb, &ctx, recal, norm_chunk);
     jp_print_trials(&bank, numharm);
     if (omp_get_wtime() - t0 > 0.05) printf("Trials calibration took    %f seconds\n", omp_get_wtime() - t0);
 

@@ -1,0 +1,7 @@
+config,v1_search_s,v2_search_s,v1_total_s,v2_total_s,speedup_search
+cpu 8 threads,11.718,4.749,12.719,5.435,2.47
+cpu 1 thread,39.425,19.171,40.730,21.137,2.06
+gpu default,1.436,0.985,2.615,1.771,1.46
+gpu numharm 4,3.138,2.116,5.109,3.008,1.48
+gpu nbox 8 (v2),,2.196,,3.032,
+gpu wmax 0 (v2),,0.009,,0.220,

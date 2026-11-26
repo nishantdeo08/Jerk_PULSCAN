@@ -13,7 +13,7 @@ NVCC  ?= nvcc
 ARCH  ?= native
 MARCH ?= -march=native
 
-CFLAGS     = -O3 $(MARCH) -Wall -Wextra -fopenmp
+CFLAGS     = -O3 $(MARCH) -ffp-contract=off -Wall -Wextra -fopenmp
 NVCC_FLAGS = -O3 -arch=$(ARCH) --use_fast_math -lineinfo -Xcompiler "-O3 $(MARCH) -fopenmp" -lgomp
 
 all: cpu gpu
