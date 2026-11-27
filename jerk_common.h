@@ -35,7 +35,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define JP_VERSION "2.0"
+#define JP_VERSION "3.0"
 #define JP_SPEED_OF_LIGHT 299792458.0
 #define JP_MAX_LINE 65536
 #define JP_MAX_HARM 16
@@ -479,22 +479,45 @@ static inline void jp_bank_finalise(jp_template_bank_t* bank) {
 // (z_mid, w) grid: z = 0, zstep, ... <= zmax; w = k*wstep, |k*wstep| <= wmax (always contains w = 0).
 // Templates are built in parallel, then identical kernels are removed (first occurrence kept,
 // PULSCAN rows first so they are never removed in favour of a jerk template).
+static int jp_cmp_double(const void* a, const void* b) {
+    double x = *(const double*)a, y = *(const double*)b;
+    return (x > y) - (x < y);
+}
+
+// Search space (user-facing, as in v1): z_start = fdot T^2 at the START of the observation,
+// |z_start| <= zmax, and |w| <= wmax. Internally every template is parameterised by the
+// mid-observation drift z_mid = z_start + w/2; time reversal maps z_mid -> -z_mid with the same
+// power profile, so each (z_start, w) is represented by (|z_mid|, w). The bank therefore covers
+// the whole user space (both signs of acceleration) with no redundant half.
+// (v2 bounded |z_mid| by zmax instead, which did not match the user's definition of zmax.)
 static inline int jp_build_template_bank(jp_template_bank_t* bank, int zmax, int zstep, int wmax, int wstep, int nbox) {
     memset(bank, 0, sizeof(*bank));
-    int nz = zmax / zstep + 1;
+    int kz = zmax / zstep;
     int kw = (wmax > 0) ? wmax / wstep : 0;
     int nw = 2 * kw + 1;
-    int ntot = nz * nw;
+    // unique (z_mid, w) pairs; w = 0 row first (PULSCAN), then w = -kw..kw (skipping 0)
+    int cap_p = nw * (2 * kz + 1);
+    double* PZ = (double*)malloc(sizeof(double) * cap_p);
+    double* PW = (double*)malloc(sizeof(double) * cap_p);
+    double* tmp = (double*)malloc(sizeof(double) * (2 * kz + 1));
+    int ntot = 0;
+    for (int iw = 0; iw < nw; iw++) {
+        int k = (iw == 0) ? 0 : ((iw - 1) < kw ? -kw + (iw - 1) : (iw - kw));
+        double w = (double)(k * wstep);
+        int n = 0;
+        for (int iz = -kz; iz <= kz; iz++) tmp[n++] = fabs(iz * zstep + 0.5 * w);
+        qsort(tmp, n, sizeof(double), jp_cmp_double);
+        for (int i = 0; i < n; i++) {
+            if (i > 0 && tmp[i] == tmp[i - 1]) continue;
+            PZ[ntot] = tmp[i]; PW[ntot] = w; ntot++;
+        }
+    }
+    free(tmp);
     jp_template_t* T = (jp_template_t*)malloc(sizeof(jp_template_t) * ntot);
     jp_box_t* B = (jp_box_t*)malloc(sizeof(jp_box_t) * (size_t)ntot * nbox);
-    // order: w = 0 row first (PULSCAN), then w = -kw..kw (skipping 0), z inner
     #pragma omp parallel for schedule(dynamic, 4)
-    for (int idx = 0; idx < ntot; idx++) {
-        int iw = idx / nz, iz = idx % nz;
-        int k = (iw == 0) ? 0 : ((iw - 1) < kw ? -kw + (iw - 1) : (iw - kw));
-        double z = (double)(iz * zstep), w = (double)(k * wstep);
-        jp_build_template(z, w, nbox, &T[idx], B + (size_t)idx * nbox);
-    }
+    for (int idx = 0; idx < ntot; idx++) jp_build_template(PZ[idx], PW[idx], nbox, &T[idx], B + (size_t)idx * nbox);
+    free(PZ); free(PW);
     bank->templates = (jp_template_t*)malloc(sizeof(jp_template_t) * ntot);
     bank->boxes = (jp_box_t*)malloc(sizeof(jp_box_t) * (size_t)ntot * nbox);
     // deduplicate (hash table on kernel hash, collision-checked)
@@ -528,6 +551,17 @@ static inline int jp_build_template_bank(jp_template_bank_t* bank, int zmax, int
     bank->analytic_factor = (zfac > 1.0 ? zfac : 1.0) * (double)nw;
     jp_bank_finalise(bank);
     return nt;
+}
+
+// z at the START of the observation reported for an incoherent candidate of template (z_mid, w):
+// the power profile cannot tell z_mid from -z_mid, so of the two start values -w/2 +- z_mid the
+// one inside |z_start| <= zmax is reported (the one nearer zero if both are).
+static inline double jp_report_z_start(double z_mid, double w, int zmax) {
+    double a = z_mid - 0.5 * w, b = -z_mid - 0.5 * w;
+    int oka = fabs(a) <= zmax + 1e-6, okb = fabs(b) <= zmax + 1e-6;
+    if (oka && !okb) return a;
+    if (okb && !oka) return b;
+    return (fabs(a) <= fabs(b)) ? a : b;
 }
 
 /* Template file format v2 (text, '#' comments):
@@ -833,13 +867,12 @@ static inline double jp_mle_trials_per_bin(const double* minlogp, long n, int gr
     return Ng / ((double)group * chunkwidth);
 }
 
-static inline void jp_calibrate_trials(jp_template_bank_t* bank, int numharm, jp_search_fn search, void* ctx, int verbose, long norm_chunk) {
-    long N = JP_CAL_BINS;
-    // complex white Gaussian noise, normalised exactly as the search will normalise real data
+// Normalised noise powers for calibration realisation `real` (deterministic)
+static inline float* jp_cal_noise_powers(long N, long norm_chunk, int real) {
     float* raw = (float*)malloc(sizeof(float) * 2 * N);
     #pragma omp parallel for
     for (long blk = 0; blk < N / 4096; blk++) {
-        uint64_t s = 0x5EED0000ULL + (uint64_t)blk * 7919ULL;
+        uint64_t s = 0x5EED0000ULL + (uint64_t)blk * 7919ULL + (uint64_t)real * 0x9E3779B97F4A7C15ULL;
         for (long i = blk * 4096; i < (blk + 1) * 4096; i++) {
             double u1 = ((jp_splitmix(&s) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
             double u2 = ((jp_splitmix(&s) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
@@ -850,32 +883,45 @@ static inline void jp_calibrate_trials(jp_template_bank_t* bank, int numharm, jp
     }
     float* P = (norm_chunk > 0) ? jp_normalised_powers(raw, N, norm_chunk) : jp_mom_normalised_powers(raw, N);
     free(raw);
+    return P;
+}
+
+static inline void jp_calibrate_trials(jp_template_bank_t* bank, int numharm, jp_search_fn search, void* ctx, int verbose, long norm_chunk) {
+    long N = JP_CAL_BINS;
+    float* P0 = jp_cal_noise_powers(N, norm_chunk, 0);
     for (int H = 1; H <= numharm; H++) {
         if (bank->have_trials[H]) continue;
-        long N_h;
-        float* Xs = jp_harmonic_sum(P, N, H, &N_h);
-        long nchunks = N_h / JP_CAL_CHUNK;                  // full chunks only
-        float* X = (float*)calloc(N_h + bank->max_length + 1, sizeof(float));
-        memcpy(X, Xs, sizeof(float) * N_h); free(Xs);
-        double* best = (double*)malloc(sizeof(double) * (size_t)bank->ntemplates * nchunks);
-        search(X, nchunks * JP_CAL_CHUNK, H, JP_CAL_CHUNK, nchunks, best, ctx);
-        double* minall = (double*)malloc(sizeof(double) * nchunks);
-        double* minpul = (double*)malloc(sizeof(double) * nchunks);
-        for (long c = 0; c < nchunks; c++) { minall[c] = 0.0; minpul[c] = 0.0; }
-        #pragma omp parallel for schedule(dynamic)
-        for (long c = 0; c < nchunks; c++) {
-            double ma = 0.0, mp = 0.0;
-            for (int t = 0; t < bank->ntemplates; t++) {
-                double lp = jp_template_logp(best[(size_t)t * nchunks + c], &bank->templates[t], H);
-                if (lp < ma) ma = lp;
-                if (bank->templates[t].is_pulscan && lp < mp) mp = lp;
+        // stage H searches N/H bins: use H independent realisations so every stage has
+        // ~JP_CAL_BINS / JP_CAL_CHUNK chunk minima (v2 used one, which left high H noisy)
+        long nch_per = (N / H) / JP_CAL_CHUNK;
+        long nchunks_tot = nch_per * H;
+        double* minall = (double*)malloc(sizeof(double) * nchunks_tot);
+        double* minpul = (double*)malloc(sizeof(double) * nchunks_tot);
+        for (int real = 0; real < H; real++) {
+            float* P = (real == 0) ? P0 : jp_cal_noise_powers(N, norm_chunk, real);
+            long N_h;
+            float* Xs = jp_harmonic_sum(P, N, H, &N_h);
+            if (real > 0) free(P);
+            float* X = (float*)calloc(N_h + bank->max_length + 1, sizeof(float));
+            memcpy(X, Xs, sizeof(float) * N_h); free(Xs);
+            double* best = (double*)malloc(sizeof(double) * (size_t)bank->ntemplates * nch_per);
+            search(X, nch_per * JP_CAL_CHUNK, H, JP_CAL_CHUNK, nch_per, best, ctx);
+            #pragma omp parallel for schedule(dynamic)
+            for (long c = 0; c < nch_per; c++) {
+                double ma = 0.0, mp = 0.0;
+                for (int t = 0; t < bank->ntemplates; t++) {
+                    double lp = jp_template_logp(best[(size_t)t * nch_per + c], &bank->templates[t], H);
+                    if (lp < ma) ma = lp;
+                    if (bank->templates[t].is_pulscan && lp < mp) mp = lp;
+                }
+                minall[real * nch_per + c] = ma; minpul[real * nch_per + c] = mp;
             }
-            minall[c] = ma; minpul[c] = mp;
+            free(best); free(X);
         }
         double ta = 0.0, tp = 0.0;
         for (int g = 1; g <= 16; g <<= 1) {
-            double a = jp_mle_trials_per_bin(minall, nchunks, g, JP_CAL_CHUNK);
-            double p = jp_mle_trials_per_bin(minpul, nchunks, g, JP_CAL_CHUNK);
+            double a = jp_mle_trials_per_bin(minall, nchunks_tot, g, JP_CAL_CHUNK);
+            double p = jp_mle_trials_per_bin(minpul, nchunks_tot, g, JP_CAL_CHUNK);
             if (verbose) printf("  calibration H=%d, groups of %2d chunks: trials/bin all %.2f, PULSCAN-only %.2f\n", H, g, a, p);
             if (a > ta) ta = a;
             if (p > tp) tp = p;
@@ -883,9 +929,9 @@ static inline void jp_calibrate_trials(jp_template_bank_t* bank, int numharm, jp
         bank->trials_all[H] = ta * JP_CAL_SAFETY;
         bank->trials_pul[H] = (bank->npulscan ? tp : ta) * JP_CAL_SAFETY;
         bank->have_trials[H] = 1;
-        free(minall); free(minpul); free(best); free(X);
+        free(minall); free(minpul);
     }
-    free(P);
+    free(P0);
 }
 
 // Cache file: one line per (bank hash, H):  <hash> <H> <all> <pul>
@@ -898,7 +944,7 @@ static inline void jp_cache_path(char* out, size_t n) {
     mkdir(dir, 0755);
     snprintf(dir, sizeof(dir), "%s/.cache/jerk_pulscan", home ? home : ".");
     mkdir(dir, 0755);
-    snprintf(out, n, "%s/trials_v2.txt", dir);
+    snprintf(out, n, "%s/trials_v3.txt", dir);
 }
 
 static inline uint64_t jp_cache_key(const jp_template_bank_t* bank, long norm_chunk) {

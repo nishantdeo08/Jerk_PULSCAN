@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Jerk PULSCAN v2 - Python reference implementation (numpy + scipy)
+Jerk PULSCAN v3 - Python reference implementation (numpy + scipy)
 
 Searches a PRESTO .fft power spectrum with a bank of "recursive boxcar" jerk templates.
 Mirrors jerk_pulscan.c (same template construction, statistics, trials model and output
@@ -36,7 +36,7 @@ import time
 import numpy as np
 from scipy.special import ndtri, gammaincc, gammaln  # noqa: F401
 
-VERSION = "2.0"
+VERSION = "3.0"
 SPEED_OF_LIGHT = 299792458.0
 CAL_BINS = 1 << 23
 CAL_CHUNK = 32768
@@ -289,13 +289,15 @@ class Bank:
 
 
 def build_template_bank(zmax, zstep, wmax, wstep, nbox):
-    nz = zmax // zstep + 1
+    """User space |z_start| <= zmax (z at the START of the observation, as in v1), |w| <= wmax.
+    Each (z_start, w) is represented internally by (|z_mid|, w), z_mid = z_start + w/2."""
+    kz = zmax // zstep
     kw = wmax // wstep if wmax > 0 else 0
     ws = [0] + [k * wstep for k in range(-kw, kw + 1) if k != 0]
     templates, seen, removed = [], set(), 0
     for w in ws:
-        for iz in range(nz):
-            t = build_template(float(iz * zstep), float(w), nbox)
+        for zm in sorted(set(abs(iz * zstep + 0.5 * w) for iz in range(-kz, kz + 1))):
+            t = build_template(float(zm), float(w), nbox)
             key = tuple(t.boxes)
             if key in seen:
                 removed += 1
@@ -303,6 +305,17 @@ def build_template_bank(zmax, zstep, wmax, wstep, nbox):
             seen.add(key)
             templates.append(t)
     return Bank(templates, max(zmax / 6.95, 1.0) * (2 * kw + 1), removed)
+
+
+def report_z_start(z_mid, w, zmax):
+    """z at the start of the observation for template (z_mid, w): -w/2 +- z_mid, the one within zmax."""
+    a, b = z_mid - 0.5 * w, -z_mid - 0.5 * w
+    oka, okb = abs(a) <= zmax + 1e-6, abs(b) <= zmax + 1e-6
+    if oka and not okb:
+        return a
+    if okb and not oka:
+        return b
+    return a if abs(a) <= abs(b) else b
 
 
 def write_template_bank(filename, bank):
@@ -440,7 +453,7 @@ def cache_path():
         return env
     d = os.path.join(os.path.expanduser("~"), ".cache", "jerk_pulscan")
     os.makedirs(d, exist_ok=True)
-    return os.path.join(d, "trials_v2.txt")
+    return os.path.join(d, "trials_v3.txt")
 
 
 def cache_key(bank, norm_chunk):
@@ -494,6 +507,185 @@ def calibrate(bank, numharm, norm_chunk):
 #  Output                                                                     #
 # --------------------------------------------------------------------------- #
 
+# --------------------------------------------------------------------------- #
+#  v3: coherent (r, z, w) refinement (mirrors jerk_refine.h)                  #
+# --------------------------------------------------------------------------- #
+
+def normalised_complex(data, chunk):
+    re, im = data[0::2].copy(), data[1::2].copy()
+    N = re.size
+    nfull = N // chunk
+    out = np.empty(N, dtype=np.complex128)
+    for arr, part in ((re, 0), (im, 1)):
+        o = np.empty(N, dtype=np.float32)
+        if nfull:
+            o[:nfull * chunk] = _norm_rows(arr[:nfull * chunk].reshape(nfull, chunk)).ravel()
+        if nfull * chunk < N:
+            o[nfull * chunk:] = _norm_rows(arr[nfull * chunk:][None, :])[0]
+        if part == 0:
+            out.real = o
+        else:
+            out.imag = o
+    out[0] = 0.0
+    return out
+
+
+def _next_pow2(n):
+    m = 64
+    while m < n:
+        m <<= 1
+    return m
+
+
+class _HBand:
+    def __init__(self, Xc, h, r0, Rr, D):
+        N = Xc.size
+        half = h * Rr + h * D + 16.0
+        k0 = max(int(math.floor(h * r0 - half)), 1)
+        k1 = min(int(math.ceil(h * r0 + half)), N - 1)
+        k1 = max(k1, k0 + 1)
+        self.h, self.k0, self.J = h, k0, k1 - k0
+        self.M = M = _next_pow2(self.J + int(math.ceil(2.0 * h * D)) + 64)
+        j = np.arange(self.J)
+        a = np.zeros(M, complex)
+        a[:self.J] = Xc[k0:k1] * np.exp(1j * np.pi * j / M)
+        self.y = np.fft.ifft(a) * M                       # y_m = sum_j a_j exp(+2 pi i j m / M)
+        self.u = (np.arange(M) + 0.5) / M
+        self.x = self.u - 0.5
+
+    def cycles(self, r, z, w, s=0.0):
+        h, x2 = self.h, self.x ** 2
+        return (h * r - self.k0) * self.u + 0.5 * h * z * x2 + h * w * x2 * self.x / 6.0 + h * s * x2 * x2 / 24.0
+
+    def power(self, r, z, w, s=0.0):
+        S = np.mean(self.y * np.exp(-2j * np.pi * self.cycles(r, z, w, s)))
+        return float(abs(S) ** 2)
+
+    def norm(self, r, z, w, s=0.0):
+        A = np.fft.fft(np.exp(2j * np.pi * self.cycles(r, z, w, s)))
+        return float(np.sum(np.abs(A[:self.J]) ** 2) / self.M ** 2)
+
+
+def refine_candidate(Xc, r0, H, zmax, wmax, fit_snap=False):
+    from scipy.optimize import minimize
+    D = 0.5 * (zmax + 0.5 * wmax) + 0.125 * wmax
+    Rr = 0.5 * D + 40.0
+    bands = [_HBand(Xc, h, r0, Rr, D) for h in range(1, H + 1)]
+    fit = lambda p: sum(b.power(*p) for b in bands)
+    zs = np.arange(-2 * (zmax // 2), 2 * (zmax // 2) + 1, 2.0)
+    ws = np.arange(-20 * (wmax // 20), 20 * (wmax // 20) + 1, 20.0) if wmax > 0 else np.array([0.0])
+    nr = int(4.0 * Rr) + 1
+    rstart = math.floor(2.0 * (r0 - Rr)) / 2.0
+    rgrid = rstart + 0.5 * np.arange(nr)
+    best = (-1.0, r0, 0.0, 0.0)
+    for z0 in zs:
+        for w in ws:
+            z = z0 + 0.5 * w          # grid over z_start, fit in z_mid
+            acc = np.zeros(nr)
+            for b in bands:
+                g = np.zeros(2 * b.M, complex)
+                g[:b.M] = b.y * np.exp(-2j * np.pi * (0.5 * b.h * z * b.x ** 2 + b.h * w * b.x ** 3 / 6.0))
+                G = np.fft.fft(g) / b.M
+                n = np.rint(2.0 * (b.h * rgrid - b.k0)).astype(int)
+                ok = (n >= 0) & (n < 2 * b.M)
+                acc[ok] += np.abs(G[n[ok]]) ** 2
+            i = int(np.argmax(acc))
+            if acc[i] > best[0]:
+                best = (acc[i], rgrid[i], z, w)
+
+    def nm(x0, step, n, maxiter):
+        f = (lambda q: -fit(list(q) + [0.0] * (4 - n))) if n < 4 else (lambda q: -fit(q))
+        simplex = np.array([x0[:n]] + [x0[:n] + np.eye(n)[d] * step[d] for d in range(n)])
+        r = minimize(f, x0[:n], method="Nelder-Mead",
+                     options=dict(initial_simplex=simplex, xatol=1e-7, fatol=1e-10, maxiter=maxiter)).x
+        out = np.array(x0, float); out[:n] = r
+        return out
+
+    x0 = np.array([best[1], best[2], best[3], 0.0])
+    for step in ((0.25, 1.0, 10.0), (0.05, 0.2, 2.0)):
+        x0 = nm(x0, step, 3, 400)
+    npar = 4 if fit_snap else 3
+    if fit_snap:
+        for step in ((0.05, 0.2, 2.0, 10.0), (0.02, 0.1, 1.0, 3.0)):
+            x0 = nm(x0, step, 4, 800)
+    P = sum(b.power(*x0) / max(b.norm(*x0), 1e-12) for b in bands)
+    f0 = fit(x0)
+    scale = P / f0 if f0 > 0 else 1.0
+    hs = np.array([0.02, 0.1, 1.0, 10.0])
+    Hm = np.zeros((npar, npar))
+    E = np.eye(4)
+    for i in range(npar):
+        for j in range(i, npar):
+            if i == j:
+                e = E[i] * hs[i]
+                Hm[i, i] = scale * (fit(x0 + e) - 2 * f0 + fit(x0 - e)) / hs[i] ** 2
+            else:
+                ei, ej = E[i] * hs[i], E[j] * hs[j]
+                v = fit(x0 + ei + ej) - fit(x0 + ei - ej) - fit(x0 - ei + ej) + fit(x0 - ei - ej)
+                Hm[i, j] = Hm[j, i] = scale * v / (4 * hs[i] * hs[j])
+    try:
+        cov = 2.0 * np.linalg.inv(-Hm)
+    except np.linalg.LinAlgError:
+        cov = np.full((npar, npar), np.nan)
+    sig = equivalent_gaussian_sigma(log_gammaq(float(H), 0.5 * P))
+    return x0, cov, P, sig
+
+
+def physical(x, cov, T):
+    """Start-of-observation r0, z0, w0, acceleration and jerk (with errors) from mid (r, z, w, s)."""
+    c = SPEED_OF_LIGHT
+
+    def ev(q):
+        r, z, w, s = q
+        r0 = r - 0.5 * z + 0.125 * w - s / 48.0
+        z0 = z - 0.5 * w + 0.125 * s
+        w0 = w - 0.5 * s
+        return np.array([r0, z0, w0, c * z0 / (T * r0), c * (w0 / (T * T * r0) - z0 * z0 / (T * T * r0 * r0))])
+
+    q = np.array(x, float)
+    base = ev(q)
+    n = cov.shape[0]
+    hs = [1e-3, 1e-3, 1e-2, 1e-2]
+    J = np.zeros((5, n))
+    for k in range(n):
+        e = np.zeros(4); e[k] = hs[k]
+        J[:, k] = (ev(q + e) - ev(q - e)) / (2 * hs[k])
+    err = np.sqrt(np.maximum(np.einsum("ik,kl,il->i", J, cov, J), 0))
+    return base, err
+
+
+def refine_and_write(filename, cands, nrefine, Xc, zmax, wmax, T, fit_snap=False):
+    D = 0.5 * (zmax + 0.5 * wmax) + 0.125 * wmax
+    Rr = 0.5 * D + 40.0
+    picks = []
+    for c in cands:  # already sorted by sigma
+        if len(picks) >= nrefine:
+            break
+        if all(abs(c["r"] - p["r"]) >= Rr for p in picks):
+            picks.append(c)
+    with open(filename, "w") as f:
+        f.write("# Jerk PULSCAN v%s coherent refinement. Errors are 1-sigma (from the curvature of the coherent power, full covariance).\n" % VERSION)
+        f.write("# frequency, z (= fdot T^2), w (= fddot T^3), fdot, fddot, acceleration and jerk are at the START of the observation;\n")
+        f.write("# rbin_mid is the mid-observation Fourier bin (same reference as the .jpulscand rbin). snap = fdddot T^4 only with -refinesnap.\n")
+        f.write("# acceleration = c*fdot/f ; jerk = d(acceleration)/dt = c*(fddot/f - fdot^2/f^2) ; coh_power summed over 'harm' harmonics (noise mean 2*harm)\n")
+        f.write("%10s %10s %10s %16s %10s %13s %12s %10s %11s %10s %11s %10s %14s %11s %14s %11s %14s %11s %14s %11s %10s %10s %9s %5s %6s %12s %10s\n" % (
+            "sigma", "coh_power", "coh_sigma", "frequency_hz", "freq_err", "period_ms", "rbin_mid", "rbin_err",
+            "z", "z_err", "w", "w_err", "accel_m_s2", "accel_err", "jerk_m_s3", "jerk_err",
+            "fdot_hz_s", "fdot_err", "fddot_hz_s2", "fddot_err", "z_incoh", "w_incoh", "rbin_inc", "harm", "tmpl", "snap", "snap_err"))
+        for c in picks:
+            x, cov, P, sig = refine_candidate(Xc, c["r"], c["harmonic"], zmax, wmax, fit_snap)
+            n = cov.shape[0]
+            er = math.sqrt(cov[0, 0]) if cov[0, 0] > 0 else float("nan")
+            es = math.sqrt(cov[3, 3]) if n == 4 and cov[3, 3] > 0 else float("nan")
+            v, e = physical(x, cov, T)
+            fr, efr = v[0] / T, e[0] / T
+            f.write("%10.4f %10.3f %10.4f %16.9f %10.3e %13.9f %12.3f %10.3e %11.4f %10.3e %11.3f %10.3e %14.6f %11.4e %14.6e %11.4e %14.6e %11.4e %14.6e %11.4e %10.1f %10.1f %9.2f %5d %6d %12.3f %10.3e\n" % (
+                c["sigma"], P, sig, fr, efr, 1000.0 / fr, x[0], er, v[1], e[1], v[2], e[2], v[3], e[3], v[4], e[4],
+                v[1] / T ** 2, e[1] / T ** 2, v[2] / T ** 3, e[2] / T ** 3, c["z"], c["w"], c["r"], c["harmonic"], c["template"],
+                x[3], es))
+    return len(picks)
+
+
 def output_filename(fftfile, zmax, wmax, numharm, nbox, tag):
     base = fftfile[:-4] if fftfile.endswith(".fft") else fftfile
     return "%s_JERK_ZMAX_%d_WMAX_%d_NUMHARM_%d_NBOX_%d_%s.jpulscand" % (base, zmax, wmax, numharm, nbox, tag)
@@ -531,6 +723,8 @@ def main():
     ap.add_argument("-normalizechunkwidth", type=int, default=None)
     ap.add_argument("-trials", choices=("calib", "pulscan"), default="calib")
     ap.add_argument("-recalibrate", action="store_true")
+    ap.add_argument("-refine", type=int, default=50, help="coherently refine the N best candidate clusters (0 = off)")
+    ap.add_argument("-refinesnap", action="store_true", help="also fit the 4th phase derivative in the refinement")
     ap.add_argument("-templates", default=None)
     ap.add_argument("-dumptemplates", default=None)
     ap.add_argument("-ncpus", type=int, default=1, help="ignored (C/GPU compatibility)")
@@ -579,6 +773,7 @@ def main():
     N = data.size // 2
     T = N * tsamp * 2.0
     P = normalised_powers(data, norm_chunk)
+    Xc = normalised_complex(data, norm_chunk) if args.refine > 0 else None
     del data
 
     cands = []
@@ -609,10 +804,14 @@ def main():
                     continue
                 idx = int(best_i[ti, c])
                 cands.append(dict(sigma=sig, power=y * t.s1 / t.s2, r=idx + t.rmid_offset, index=idx,
-                                  z=t.z, w=t.w, harmonic=H, template=ti))
+                                  z=report_z_start(t.z, t.w, args.zmax), w=t.w, harmonic=H, template=ti))
 
     out = output_filename(args.file, args.zmax, args.wmax, args.numharm, args.nbox, "py")
     write_candidates(out, cands, T)
+    if Xc is not None:
+        t0 = time.time()
+        n = refine_and_write(out[:-10] + ".jrefined", cands, args.refine, Xc, args.zmax, args.wmax, T, args.refinesnap)
+        print("Coherent refinement of %d candidate(s) took %f seconds" % (n, time.time() - t0))
     print("--------------------------------------------")
     print("Total time spent was       %f seconds" % (time.time() - t_prog))
     print("%d candidates written to %s" % (len(cands), out))

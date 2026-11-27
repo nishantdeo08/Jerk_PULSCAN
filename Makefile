@@ -1,4 +1,4 @@
-# Makefile for Jerk PULSCAN v2
+# Makefile for Jerk PULSCAN v3
 #
 #   make cpu          -> ./jerk_pulscan       (C + OpenMP)
 #   make gpu          -> ./jerk_pulscan_gpu   (CUDA; set ARCH, e.g. make gpu ARCH=sm_80)
@@ -22,10 +22,10 @@ cpu: jerk_pulscan
 
 gpu: jerk_pulscan_gpu
 
-jerk_pulscan: jerk_pulscan.c jerk_common.h
+jerk_pulscan: jerk_pulscan.c jerk_common.h jerk_refine.h
 	$(CC) $(CFLAGS) jerk_pulscan.c -o jerk_pulscan -lm
 
-jerk_pulscan_gpu: jerk_pulscan_gpu.cu jerk_common.h
+jerk_pulscan_gpu: jerk_pulscan_gpu.cu jerk_common.h jerk_refine.h
 	$(NVCC) jerk_pulscan_gpu.cu -o jerk_pulscan_gpu $(NVCC_FLAGS) -lm
 
 clean:

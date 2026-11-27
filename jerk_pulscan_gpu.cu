@@ -25,6 +25,7 @@
 #include <omp.h>
 #endif
 #include "jerk_common.h"
+#include "jerk_refine.h"
 
 #define TILE 4096                 // spectral bins searched per block (v1: 1024)
 #define THREADS 256               // threads per block
@@ -290,7 +291,7 @@ static const char* get_str_arg(int argc, char* argv[], const char* name) {
 
 static void usage(const char* prog) {
     printf("USAGE: %s file.fft [options]\n", prog);
-    printf("\t-zmax [int]\t\t\tMax z at mid-observation (default 200)\n");
+    printf("\t-zmax [int]\t\t\tMax |z| = |fdot|*T^2 at the start of the observation (default 200)\n");
     printf("\t-zstep [int]\t\t\tStep in z (default 2)\n");
     printf("\t-wmax [int]\t\t\tMax |w| (default 600, 0 = PULSCAN search)\n");
     printf("\t-wstep [int]\t\t\tStep in w (default 20)\n");
@@ -303,6 +304,8 @@ static void usage(const char* prog) {
     printf("\t-ncpus [int]\t\t\tHost threads (default 1)\n");
     printf("\t-trials [calib|pulscan]\t\tTrials model (default calib, cached)\n");
     printf("\t-recalibrate\t\t\tIgnore the trials cache\n");
+    printf("\t-refine [int]\t\t\tCoherently refine (r, z, w) of the N best candidate clusters on the host (default 50, 0 = off)\n");
+    printf("\t-refinesnap\t\t\tAlso fit the 4th phase derivative (snap) in the refinement: unbiased for tight orbits (T/Pb > ~0.05), larger errors\n");
     printf("\t-templates [file]\t\tRead templates from file\n");
     printf("\t-dumptemplates [file]\t\tWrite templates (with calibrated trials) and exit\n");
 }
@@ -315,7 +318,7 @@ int main(int argc, char* argv[]) {
     printf("%s\n", jerk_pulscan_frame);
     if (argc < 2 || argv[1][0] == '-') { usage(argv[0]); return 1; }
     static const char* const known[] = {"-ncpus", "-zmax", "-zstep", "-wmax", "-wstep", "-nbox", "-numharm", "-sigma",
-        "-chunkwidth", "-normalizechunkwidth", "-templates", "-dumptemplates", "-trials", "-recalibrate", "-cpunorm", NULL};
+        "-chunkwidth", "-normalizechunkwidth", "-templates", "-dumptemplates", "-trials", "-recalibrate", "-cpunorm", "-refine", "-refinesnap", NULL};
     if (jp_check_unknown_args(argc, argv, known)) return 1;
 
     auto t_prog = std::chrono::high_resolution_clock::now();
@@ -331,6 +334,9 @@ int main(int argc, char* argv[]) {
     int cpunorm    = get_int_arg(argc, argv, "-cpunorm", 0);
     int norm_chunk = get_int_arg(argc, argv, "-normalizechunkwidth", zmax * 30);
     int ncpus      = get_int_arg(argc, argv, "-ncpus", 1);
+    int nrefine    = get_int_arg(argc, argv, "-refine", 50);
+    int refinesnap = 0;
+    for (int i = 2; i < argc; i++) if (strcmp(argv[i], "-refinesnap") == 0) refinesnap = 1;
     const char* template_file = get_str_arg(argc, argv, "-templates");
     const char* dump_file = get_str_arg(argc, argv, "-dumptemplates");
     const char* trials_opt = get_str_arg(argc, argv, "-trials");
@@ -431,6 +437,9 @@ int main(int argc, char* argv[]) {
         cudaFree(raw_d); cudaFree(re_d); cudaFree(im_d);
         printf("Copy + normalisation + magnitude took:  %f ms\n", ms_since(tc));
     }
+    // normalised complex spectrum for the coherent refinement (host; same normalisation as the search)
+    float* Xc = NULL;
+    if (nrefine > 0) Xc = cpunorm ? jp_normalised_complex(raw, N, norm_chunk) : jp_mom_normalised_complex(raw, N);
     free(raw);
     CUDA_CHECK(cudaMemset(P_d, 0, sizeof(float)));   // DC bin
 
@@ -475,7 +484,7 @@ int main(int argc, char* argv[]) {
                 cd->power = y * tp->s1 / tp->s2;
                 cd->index = (long)(0xFFFFFFFFu - (unsigned int)(key & 0xFFFFFFFFull));
                 cd->r = (double)cd->index + tp->rmid_offset;
-                cd->z = tp->z; cd->w = tp->w;
+                cd->z = jp_report_z_start(tp->z, tp->w, zmax); cd->w = tp->w;   // z at the start of the observation
                 cd->harmonic = H; cd->template_id = t;
             }
         }
@@ -487,6 +496,14 @@ int main(int argc, char* argv[]) {
     char outname[1024];
     jp_output_filename(outname, sizeof(outname), fftfile, cpunorm ? "gpu_cpunorm" : "gpu", zmax, wmax, numharm, nbox);
     jp_write_candidates(outname, cands, ncands, T);
+    if (Xc) {
+        tc = std::chrono::high_resolution_clock::now();
+        char refname[1100];
+        snprintf(refname, sizeof(refname), "%.*s.jrefined", (int)(strlen(outname) - 10), outname);
+        int nr = jp_refine_and_write(refname, cands, ncands, nrefine, Xc, N, zmax, wmax, T, refinesnap);
+        printf("Coherent refinement of %d candidate(s) took: %f ms -> %s\n", nr, ms_since(tc), refname);
+        free(Xc);
+    }
     printf("--------------------------------------------\n");
     printf("Total time spent was                    " GREEN "%f ms" RESET "\n", ms_since(t_prog));
     printf("%ld candidates written to %s\n", ncands, outname);

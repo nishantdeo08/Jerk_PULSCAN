@@ -19,6 +19,7 @@
 #include <math.h>
 #include <omp.h>
 #include "jerk_common.h"
+#include "jerk_refine.h"
 
 #define BLK 2048   // sub-block of a chunk processed per template (cache blocking)
 
@@ -38,7 +39,7 @@ static const char* get_str_arg(int argc, char* argv[], const char* name) {
 static void usage(const char* prog) {
     printf("USAGE: %s file.fft [options]\n", prog);
     printf("\t-ncpus [int]\t\t\tNumber of OpenMP threads (default 1)\n");
-    printf("\t-zmax [int]\t\t\tMax z = fdot*T^2 at mid-observation, in bins (default 200)\n");
+    printf("\t-zmax [int]\t\t\tMax |z| = |fdot|*T^2 at the start of the observation, in bins (default 200)\n");
     printf("\t-zstep [int]\t\t\tStep in z (default 2)\n");
     printf("\t-wmax [int]\t\t\tMax |w| = |fddot|*T^3 in bins (default 600, 0 = PULSCAN search)\n");
     printf("\t-wstep [int]\t\t\tStep in w (default 20); the w grid is centred on w = 0\n");
@@ -50,6 +51,8 @@ static void usage(const char* prog) {
     printf("\t-trials [calib|pulscan]\t\tcalib (default): trials calibrated on noise (cached);\n");
     printf("\t\t\t\t\tpulscan: v1/PULSCAN analytic zmax/6.95 x n_w\n");
     printf("\t-recalibrate\t\t\tIgnore the trials cache and calibrate again\n");
+    printf("\t-refine [int]\t\t\tCoherently refine (r, z, w) of the N best candidate clusters (default 50, 0 = off)\n");
+    printf("\t-refinesnap\t\t\tAlso fit the 4th phase derivative (snap) in the refinement: unbiased for tight orbits (T/Pb > ~0.05), larger errors\n");
     printf("\t-templates [file]\t\tRead templates from file instead of building the (z,w) grid\n");
     printf("\t-dumptemplates [file]\t\tWrite the template bank (with calibrated trials) and exit\n");
 }
@@ -115,7 +118,7 @@ int main(int argc, char* argv[]) {
     if (argc < 2 || argv[1][0] == '-') { usage(argv[0]); return 1; }
 
     static const char* const known[] = {"-ncpus", "-zmax", "-zstep", "-wmax", "-wstep", "-nbox", "-numharm", "-sigma",
-        "-chunkwidth", "-normalizechunkwidth", "-templates", "-dumptemplates", "-trials", "-recalibrate", NULL};
+        "-chunkwidth", "-normalizechunkwidth", "-templates", "-dumptemplates", "-trials", "-recalibrate", "-refine", "-refinesnap", NULL};
     if (jp_check_unknown_args(argc, argv, known)) return 1;
 
     const char* fftfile = argv[1];
@@ -129,6 +132,9 @@ int main(int argc, char* argv[]) {
     double sigma_threshold = get_double_arg(argc, argv, "-sigma", 2.0);
     int chunkwidth = get_int_arg(argc, argv, "-chunkwidth", 32768);
     int norm_chunk = get_int_arg(argc, argv, "-normalizechunkwidth", zmax * 30);
+    int nrefine    = get_int_arg(argc, argv, "-refine", 50);
+    int refinesnap = 0;
+    for (int i = 2; i < argc; i++) if (strcmp(argv[i], "-refinesnap") == 0) refinesnap = 1;
     const char* template_file = get_str_arg(argc, argv, "-templates");
     const char* dump_file = get_str_arg(argc, argv, "-dumptemplates");
     const char* trials_opt = get_str_arg(argc, argv, "-trials");
@@ -181,6 +187,7 @@ int main(int argc, char* argv[]) {
 
     t0 = omp_get_wtime();
     float* P = jp_normalised_powers(raw, N, norm_chunk);
+    float* Xc = (nrefine > 0) ? jp_normalised_complex(raw, N, norm_chunk) : NULL;
     free(raw);
     printf("Normalizing the data took  %f seconds using %d thread(s)\n", omp_get_wtime() - t0, ncpus);
 
@@ -229,7 +236,7 @@ int main(int argc, char* argv[]) {
                 cd->power = yv * tp->s1 / tp->s2;
                 cd->index = best_i[(size_t)t * num_chunks + c];
                 cd->r = (double)cd->index + tp->rmid_offset;
-                cd->z = tp->z;
+                cd->z = jp_report_z_start(tp->z, tp->w, zmax);   // z at the start of the observation
                 cd->w = tp->w;
                 cd->harmonic = H;
                 cd->template_id = t;
@@ -243,6 +250,14 @@ int main(int argc, char* argv[]) {
     jp_output_filename(outname, sizeof(outname), fftfile, "cpu", zmax, wmax, numharm, nbox);
     jp_write_candidates(outname, cands, ncands, T);
 
+    if (Xc) {
+        t0 = omp_get_wtime();
+        char refname[1100];
+        snprintf(refname, sizeof(refname), "%.*s.jrefined", (int)(strlen(outname) - 10), outname);
+        int nr = jp_refine_and_write(refname, cands, ncands, nrefine, Xc, N, zmax, wmax, T, refinesnap);
+        printf("Coherent refinement of %d candidate(s) took %f seconds -> %s\n", nr, omp_get_wtime() - t0, refname);
+        free(Xc);
+    }
     printf("--------------------------------------------\n");
     printf("Total time spent was       " GREEN "%f seconds" RESET "\n", omp_get_wtime() - t_program);
     printf("%ld candidates written to %s\n", ncands, outname);

@@ -1,4 +1,4 @@
-# Jerk PULSCAN v2
+# Jerk PULSCAN v3
 
 A jerk-search extension of [PULSCAN](https://github.com/jack-white1/pulscan). PULSCAN convolves the
 normalised FFT power spectrum with a single boxcar of width z+1 (constant fdot). Jerk PULSCAN
@@ -14,6 +14,7 @@ Three implementations share the same templates, statistics and output format:
 | `jerk_pulscan.c` | C + OpenMP | CPU version |
 | `jerk_pulscan_gpu.cu` | CUDA | GPU version |
 | `jerk_common.h` | C | Shared host code: templates, statistics, trials calibration, I/O |
+| `jerk_refine.h` | C | v3: coherent (r, z, w) refinement, acceleration and jerk with errors |
 
 No external dependencies beyond OpenMP / CUDA.
 
@@ -29,9 +30,13 @@ python3 jerk_pulscan.py data.fft       -zmax 200 -wmax 600 -nbox 4 -numharm 4
 ```
 
 The first run with a new (zmax, zstep, wmax, wstep, nbox, numharm, normalisation) combination
-calibrates the number of independent trials on simulated noise (GPU ~1.5–6 s, CPU ~10–30 s per
-harmonic stage) and caches it in `~/.cache/jerk_pulscan/trials_v2.txt` (override with
-`JERK_PULSCAN_CACHE`). Later runs read the cache.
+calibrates the number of independent trials on simulated noise (GPU ~2–5 s per harmonic stage,
+~35 s for 8 stages; CPU several times longer) and caches it in `~/.cache/jerk_pulscan/trials_v3.txt`
+(override with `JERK_PULSCAN_CACHE`). Later runs read the cache.
+
+**Recommended threading:** use all hardware threads and pin them, e.g.
+`OMP_PROC_BIND=close OMP_PLACES=threads ./jerk_pulscan data.fft -ncpus 8` (fastest and most stable
+on a 4-core/8-thread laptop CPU).
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -48,6 +53,8 @@ harmonic stage) and caches it in `~/.cache/jerk_pulscan/trials_v2.txt` (override
 | `-dumptemplates FILE` | – | Write the template bank (with calibrated trials) and exit |
 | `-ncpus` | 1 | OpenMP threads |
 | `-cpunorm` (GPU only) | 0 | 1 = exact CPU median/MAD normalisation on the host instead of GPU median-of-medians |
+| `-refine` | 50 | Coherently refine the N best candidate clusters (0 = off); writes `.jrefined` |
+| `-refinesnap` | – | Also fit the 4th phase derivative (snap) in the refinement (tight orbits, T/Pb ≳ 0.05) |
 
 Unknown options and invalid values (zstep, wstep, nbox < 1, negative zmax/wmax) are errors.
 
@@ -106,7 +113,34 @@ Same as PULSCAN: X_j = Σ_{h=1..H} Σ_{k<h} P[h·j + k]. One template bank serve
   the two looks. A signal that PULSCAN detects is therefore detected by Jerk PULSCAN with at most
   ln 2/σ ≈ 0.1σ less significance, while jerk signals gain from the jerk templates.
 
-### 5. GPU normalisation
+### 5. Coherent refinement, acceleration and jerk (v3)
+The incoherent search detects signals, but a sum of powers cannot pin down (z, w): many (z, w)
+give nearly the same power profile, so the template (z, w) is right only ~14% of the time. v3
+refines every candidate cluster (`-refine N`, default 50) with the complex spectrum, fitting the
+exact Fourier response of a chirp,
+
+    A_k(r, z, w) = ∫₀¹ exp(2πi[r u + z (u−½)²/2 + w (u−½)³/6] − 2πi k u) du
+
+and maximising the coherent power Σ_h |Σ_k X_k A*_k(h r, h z, h w)|² / Σ_k|A_k|² over harmonics
+h = 1…H (as PRESTO does for accelsearch candidates):
+
+1. coarse grid over the whole search space (Δz = 2, Δw = 20, half-bin r via one FFT per (z, w));
+2. Nelder–Mead on continuous (r, z, w) (plus snap with `-refinesnap`);
+3. covariance = 2·H⁻¹ from the numerical Hessian (ΔP = 1 contour);
+4. physical values at mid-observation with full error propagation:
+   f = r/T, ḟ = z/T², f̈ = w/T³, **acceleration a = c·ḟ/f** (PULSCAN/PRESTO convention) and
+   **jerk j = da/dt = c·(f̈/f − ḟ²/f²)** (exact derivative; v1/v2 printed c·f̈/f from the grid w).
+
+Output `<…>.jrefined`: incoherent sigma, coherent power and sigma, frequency, period, rbin, z, w,
+ḟ, f̈, acceleration and jerk, each with its 1σ error.
+
+Validation (testing/scripts/val_v3.py): chirps — every refined signal at the right (z, w), median
+|Δz| 0.08–0.32, |Δw| 1.4–3.3, |Δr| 0.04–0.09 bins, pull widths ≈ 1; binary pulsars with a real
+Roemer delay and 4 harmonics — acceleration to 0.4%, jerk to ~4% of its value with calibrated
+errors; for tight orbits the 4th-order phase term biases the acceleration slightly (use
+`-refinesnap`).
+
+### 6. GPU normalisation
 PULSCAN's median-of-medians over-estimates the MAD of Gaussian noise by 4.3%, which biased the
 normalised powers ~8% low. The MAD scale is corrected from 1.4826 to 1.4210.
 
@@ -118,9 +152,9 @@ the comparison report for results.
 
 ## Known limitations
 
-* Candidates are detections: in an incoherent power search, (z, w) are strongly degenerate, so
-  the reported z, w and rbin are approximate. Refine coherently (e.g. PRESTO `accelsearch -wmax`
-  or folding).
+* The `.jpulscand` (z, w, rbin) are the incoherent template values (approximate); use the
+  `.jrefined` values. Refinement assumes a cubic phase (quartic with `-refinesnap`): very tight
+  orbits (T/Pb ≳ 0.2) need an orbital fit.
 * No candidate sifting across templates (same as PULSCAN).
 * The trials calibration is measured at moderate tail depth and extrapolated with a ×1.5 safety
   factor; very high thresholds rely on that extrapolation.
